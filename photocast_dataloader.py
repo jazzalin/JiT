@@ -132,6 +132,9 @@ def select_references(index, I0_times, target_times, max_age_days=14, tod_window
     return best, age, c_paths, c_time
 
 
+REF_PREV24H = -2  # ref_idx of a sample whose reference is its It_prev frame (fallback "prev24h")
+
+
 class PanoramaNorthRoll(v2.Transform):
     """Roll 360 deg panorama to North heading"""
 
@@ -320,6 +323,7 @@ class Photocast2DDatasetZarr(Dataset):
                  image_root_dir,
                  shared_weather_ds,
                  weather_scaler_file,
+                 weather_variables=None,
                  viewshed_radius=4000,
                  w_transform=True,
                  img_transform=None,
@@ -327,7 +331,8 @@ class Photocast2DDatasetZarr(Dataset):
                  reference_times=[(-1, "D")],
                  date_ranges=None,
                  native_size=None,
-                 reference=None):
+                 reference=None,
+                 minutes=None):
         """
         Args:
             csv_file: Contains information on the timesteps available for training
@@ -347,10 +352,17 @@ class Photocast2DDatasetZarr(Dataset):
             reference: None for no reference frame, or a dict with the clear-sky reference settings
                 (see select_references): dir (folder of the clear_score_index.py outputs), max_age_days,
                 tod_window_min, quantile. Samples then also hold "reference": (Iref, ref_age), with Iref black and
-                ref_age -1 when no clear frame qualifies (ref_age: age / REF_AGE_SCALE_DAYS, a [1] tensor)
+                ref_age -1 when no clear frame qualifies (ref_age: age / REF_AGE_SCALE_DAYS, a [1] tensor).
+                With reference.fallback "prev24h", samples without a clear frame use their It_prev frame (24h before
+                the target) instead, with ref_age from its true age (I0 - It_prev) or reference.fallback_age when set
+            minutes: None keeps every frame; a list of minutes past the hour to keep, e.g. [0] for hourly frames
+                only (when the intra-hour images were not converted or were removed from image_root_dir)
         """
         self.data = pd.read_csv(csv_file, index_col=0)
         self.data.index = pd.to_datetime(self.data["reference"])
+
+        if minutes is not None:
+            self.data = self.data[np.isin(self.data.index.minute, list(minutes))]
 
         if date_ranges is not None:
             keep = np.zeros(len(self.data), dtype=bool)
@@ -369,16 +381,16 @@ class Photocast2DDatasetZarr(Dataset):
         )
 
         # weather columns to load from zarr dataset
-        self.weather_columns = ['FF', 'PT', 'WG', 'CT', 'RS', 'Z0', 'TW', 'TD', 'TG', 'ZS',
-                                'RR', 'SU', 'ZM', 'DD', 'TT']
+        self.weather_columns = list(weather_variables) if weather_variables is not None else list(INCA_VARIABLES)
         self._weather_ds = shared_weather_ds[self.weather_columns]
 
         # load scaler file for weather normalization
         weather_std_file = np.load(weather_scaler_file)
         weather_std = []
+        missing = [c for c in self.weather_columns if c not in weather_std_file]
+        assert not missing, "weather variables {} not in {}".format(missing, weather_scaler_file)
         for c in self.weather_columns:
-            if c in weather_std_file:
-                weather_std.append(weather_std_file[c])
+            weather_std.append(weather_std_file[c])
 
         weather_std.append([0, 366]) # scaling for doy
         weather_std.append([0, 24 * 60]) # scaling for tod in minutes
@@ -427,9 +439,21 @@ class Photocast2DDatasetZarr(Dataset):
                 index, self.times[self.pairs[:, 1]], self.times[self.pairs[:, 2]],
                 max_age_days=reference.get("max_age_days", 14), tod_window_min=reference.get("tod_window_min", 60),
                 quantile=reference.get("quantile", 0.9))
-            self.ref_idx = ref.astype(np.int32)
             self.ref_age = reference_age_value(age)
-            self.ref_fraction = float((ref >= 0).mean()) if len(ref) else 0.0
+            self.clear_fraction = float((ref >= 0).mean()) if len(ref) else 0.0
+            # fallback: the sample's It_prev frame (24h before the target) when no clear frame qualifies
+            fallback = reference.get("fallback", "none")
+            assert fallback in ("none", "prev24h"), f"unknown reference.fallback {fallback!r}"
+            if fallback == "prev24h":
+                use = ref < 0
+                ref[use] = REF_PREV24H
+                if reference.get("fallback_age") is not None:
+                    self.ref_age[use] = reference["fallback_age"]
+                else:
+                    prev_age = (self.times[self.pairs[:, 1]] - self.times[self.pairs[:, 0]]) / np.timedelta64(1, "D")
+                    self.ref_age[use] = reference_age_value(prev_age[use])
+            self.ref_idx = ref.astype(np.int32)
+            self.ref_fraction = float((ref != -1).mean()) if len(ref) else 0.0
 
     def __len__(self):
         return len(self.pairs)
@@ -508,7 +532,10 @@ class Photocast2DDatasetZarr(Dataset):
         Iref, ref_time = None, ""
         if self.reference is not None:
             r = int(self.ref_idx[index])
-            if r >= 0:
+            if r == REF_PREV24H:
+                Iref = tv_tensors.Image(It_prev.clone())
+                ref_time = pd.Timestamp(self.times[It_prev_idx]).strftime('%Y-%m-%d_%H:%M') + " (It_prev)"
+            elif r >= 0:
                 try:
                     Iref = F.to_image(Img.open(os.path.join(self.image_root_dir, self.ref_paths[r].decode())).convert("RGB"))
                     ref_time = pd.Timestamp(self.ref_times[r]).strftime('%Y-%m-%d_%H:%M')
@@ -626,8 +653,27 @@ def reference_from_cfg(cfg):
         return None
     return reference
 
+# weather variables of the INCA zarr, used when data.weather_variables is not set (configs of older runs)
+INCA_VARIABLES = ('FF', 'PT', 'WG', 'CT', 'RS', 'Z0', 'TW', 'TD', 'TG', 'ZS', 'RR', 'SU', 'ZM', 'DD', 'TT')
+
+
+def open_weather(cfg):
+    """Weather zarr store data.weather_root_dir/data.weather_zarr (default inca.zarr), opened once and shared"""
+    path = os.path.join(cfg["data"]["weather_root_dir"], cfg["data"].get("weather_zarr", "inca.zarr"))
+    return xr.open_zarr(path, consolidated=True, chunks=None)
+
+
+def weather_variables_from_cfg(cfg):
+    return cfg["data"].get("weather_variables") or list(INCA_VARIABLES)
+
+CAMERA_CSV_DIRS = ("2026-11-25_train_cams", "2026-11-25_test_cams")  # searched in order (test: held-out cameras)
+
 def camera_csv_path(cfg, camera):
-    return os.path.join(cfg['data']['image_root_dir'], "images", "2026-09-24_train_cams", f"{camera}.csv")
+    for folder in CAMERA_CSV_DIRS:
+        path = os.path.join(cfg['data']['image_root_dir'], "images", folder, f"{camera}.csv")
+        if os.path.exists(path):
+            return path
+    return os.path.join(cfg['data']['image_root_dir'], "images", CAMERA_CSV_DIRS[0], f"{camera}.csv")
 
 def get_photocast_dataloader(cfg):
     """
@@ -647,7 +693,7 @@ def get_photocast_dataloader(cfg):
 
     reference = reference_from_cfg(cfg)
 
-    shared_weather = xr.open_zarr(os.path.join(cfg["data"]["weather_root_dir"], "inca.zarr"), consolidated=True, chunks=None)
+    shared_weather = open_weather(cfg)
 
     datasets = []
     cameras = []
@@ -660,10 +706,12 @@ def get_photocast_dataloader(cfg):
                                        image_root_dir=cfg['data']["image_root_dir"],
                                        shared_weather_ds=shared_weather,
                                        weather_scaler_file=cfg["data"]["weather_scaler_file"],
+                                       weather_variables=weather_variables_from_cfg(cfg),
                                        viewshed_radius=cfg["data"]["viewshed_radius"],
                                        img_transform=transforms,
                                        lead_times=cfg["data"]["lead_times"],
                                        date_ranges=cfg["data"].get("date_ranges"),
+                                       minutes=cfg["data"].get("minutes"),
                                        native_size=native_size,
                                        reference=reference)
             )
@@ -678,10 +726,13 @@ def get_photocast_dataloader(cfg):
     print(f"Loaded {len(cameras)}/{len(cfg['data']['train'])} cameras, {len(dataset)} samples")
     for camera, d in zip(cameras, datasets):
         print(f"  {camera}  {len(d)} samples ({len(d.data)} images)" + (f", width {d.width}" if d.width else "")
-              + (f", reference for {100 * d.ref_fraction:.0f}%" if reference is not None else ""))
+              + (f", reference for {100 * d.ref_fraction:.0f}% (clear frame {100 * d.clear_fraction:.0f}%)"
+                 if reference is not None else ""))
     if reference is not None:
         n_ref = sum(d.ref_fraction * len(d) for d in datasets)
-        print(f"Reference frames for {100 * n_ref / max(len(dataset), 1):.1f}% of the samples "
-              f"(max age {reference.get('max_age_days', 14)} days, +-{reference.get('tod_window_min', 60)} min)")
+        n_clear = sum(d.clear_fraction * len(d) for d in datasets)
+        print(f"Reference frames for {100 * n_ref / max(len(dataset), 1):.1f}% of the samples: clear frames for "
+              f"{100 * n_clear / max(len(dataset), 1):.1f}% (max age {reference.get('max_age_days', 14)} days, "
+              f"+-{reference.get('tod_window_min', 60)} min), It_prev fallback for {100 * (n_ref - n_clear) / max(len(dataset), 1):.1f}%")
 
     return dataset

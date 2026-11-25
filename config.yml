@@ -56,8 +56,8 @@ trainer:
 
 data:
   lead_times: 
-    - 120
-    - 120
+    - 60
+    - 60
   # images kept for training/evaluation, [start, end] inclusive (the weather for 2024-12-29 is broken)
   date_ranges:
     - ['2024-01-01 00:00:00', '2024-12-28 23:59:59']
@@ -89,12 +89,11 @@ data:
     max_age_days: 14
     tod_window_min: 60
     quantile: 0.9
-    # fallback when no clear frame qualifies: median of the frames at the target's hour over the 30 days before the
-    # latest anchor <= I0 (median_reference.py), with the age channel set to median_age (clear frames: age / 30 days,
-    # at most 14 / 30 = 0.47; no reference: -1)
-    median_dir: ./data/images/references_median
-    median_age: 1.0
-    median_max_age_days: 14
+    # fallback when no clear frame qualifies: prev24h (the sample's It_prev frame, 24h before the target) or none
+    # (black, age -1); fallback_age: age-channel value of the It_prev fallback, set above every clear-frame age
+    # (age / 30 days, at most 14 / 30 = 0.47) to flag it; null for its true age (I0 - It_prev, 22 h / 30 d = 0.03)
+    fallback: prev24h
+    fallback_age: 1.0
   num_workers: 40
   viewshed_radius: 8000
   train:

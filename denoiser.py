@@ -137,13 +137,25 @@ class Denoiser(nn.Module):
         return loss
 
     @torch.no_grad()
-    def generate(self, I0, It_prev, w0, wt, wt_prev, angle_mask, view_mask, Iref=None, ref_age=None):
-        """Samples It given the conditioning frames and weather (and the reference frame for reference models)"""
+    def generate(self, I0, It_prev, w0, wt, wt_prev, angle_mask, view_mask, Iref=None, ref_age=None,
+                 x_init=None, t_start=0.0):
+        """Samples It given the conditioning frames and weather (and the reference frame for reference models).
+
+        SDEdit-style start: with x_init (an image in [-1, 1]) and t_start in (0, 1), sampling starts from
+        z = t_start * x_init + (1 - t_start) * noise, i.e. x_init noised to time t_start, and integrates
+        from t_start to 1. The number of steps is scaled by (1 - t_start) to keep the step size unchanged."""
         cond, w = self.make_conditioning(I0, It_prev, w0, wt, wt_prev, angle_mask, view_mask, Iref, ref_age)
         device = I0.device
         bsz = I0.size(0)
         z = self.noise_scale * torch.randn(bsz, 3, *I0.shape[-2:], device=device)
-        timesteps = torch.linspace(0.0, 1.0, self.steps+1, device=device).view(-1, *([1] * z.ndim)).expand(-1, bsz, -1, -1, -1)
+        steps = self.steps
+        if x_init is not None and t_start > 0:
+            assert 0.0 < t_start < 1.0, 't_start must be in (0, 1)'
+            z = t_start * x_init.to(z.dtype) + (1 - t_start) * z
+            steps = max(1, round(self.steps * (1 - t_start)))
+        else:
+            t_start = 0.0
+        timesteps = torch.linspace(t_start, 1.0, steps+1, device=device).view(-1, *([1] * z.ndim)).expand(-1, bsz, -1, -1, -1)
 
         if self.method == "euler":
             stepper = self._euler_step
@@ -153,7 +165,7 @@ class Denoiser(nn.Module):
             raise NotImplementedError
 
         # ode
-        for i in range(self.steps - 1):
+        for i in range(steps - 1):
             t = timesteps[i]
             t_next = timesteps[i + 1]
             z = stepper(z, t, t_next, cond, w)

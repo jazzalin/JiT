@@ -36,7 +36,8 @@ import yaml
 from PIL import Image, ImageDraw
 
 from denoiser import Denoiser
-from photocast_dataloader import Photocast2DDatasetZarr, get_photocast_transforms, camera_csv_path, reference_from_cfg
+from photocast_dataloader import (Photocast2DDatasetZarr, get_photocast_transforms, camera_csv_path, reference_from_cfg,
+                                  open_weather, weather_variables_from_cfg)
 
 
 def get_args_parser():
@@ -268,7 +269,7 @@ def main(args):
     print('Cameras:', cameras)
     print('Output:', output_dir)
 
-    shared_weather = xr.open_zarr(os.path.join(cfg['data']['weather_root_dir'], 'inca.zarr'), consolidated=True, chunks=None)
+    shared_weather = open_weather(cfg)
     weight_keys = {'1': 'model_ema1', '2': 'model_ema2', 'none': 'model'}
     settings = [(e, c) for e in args.ema for c in args.cfg]
     if any(c != 1.0 for c in args.cfg) and getattr(train_args, 'weather_drop_prob', 0.0) == 0:
@@ -292,10 +293,11 @@ def main(args):
                                                  image_root_dir=cfg['data']['image_root_dir'],
                                                  shared_weather_ds=shared_weather,
                                                  weather_scaler_file=cfg['data']['weather_scaler_file'],
+                                                 weather_variables=weather_variables_from_cfg(cfg),
                                                  viewshed_radius=cfg['data']['viewshed_radius'],
                                                  img_transform=transform,
                                                  lead_times=cfg['data']['lead_times'],
-                                                 date_ranges=cfg['data'].get('date_ranges'),
+                                                 date_ranges=cfg['data'].get('date_ranges'), minutes=cfg['data'].get('minutes'),
                                                  native_size=native_size,
                                                  reference=reference)
             except (FileNotFoundError, IndexError) as e:

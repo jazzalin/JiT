@@ -40,7 +40,8 @@ def get_args_parser():
                         help='Panoramas of any width: position embedding and column RoPE from each column azimuth')
     parser.add_argument('--turn_tokens', type=int, default=None,
                         help='Cylindrical models: nominal patches per 360 deg for the column RoPE frequencies '
-                             '(default 48 * 32 / patch_size: 48 for 32 px patches, 96 for 16 px patches)')
+                             '(default 48 * 32 / patch_size * height / 256: 48 for 32 px patches at height 256, 96 for 16 px '
+                             'patches at 256 or 32 px patches at 512)')
     parser.add_argument('--fused_attn', action='store_true',
                         help="Memory-efficient attention (torch scaled_dot_product_attention / FlashAttention) instead "
                              "of the explicit fp32 attention matrix; needed for 16 px patches on full panoramas")
@@ -295,9 +296,11 @@ def main(args):
     torch._dynamo.config.cache_size_limit = 128
     torch._dynamo.config.optimize_ddp = False
 
-    # Column RoPE frequencies of cylindrical models scale with the patch size (48 nominal patches per turn at 32 px)
+    # Column RoPE frequencies of cylindrical models scale with the patches per turn: 48 nominal patches per turn at
+    # 32 px and height 256, i.e. 96 for 16 px patches or for 32 px patches at height 512 (same angle per token)
     if args.turn_tokens is None:
-        args.turn_tokens = 48 * 32 // int(args.model.split('/')[-1])
+        height = args.img_size if isinstance(args.img_size, int) else args.img_size[0]
+        args.turn_tokens = 48 * 32 // int(args.model.split('/')[-1]) * height // 256
 
     # Create denoiser
     model = Denoiser(args)

@@ -23,9 +23,22 @@ class WandbLogger:
             if resume and os.path.exists(id_file):
                 with open(id_file) as f:
                     run_id = f.read().strip() or None
-        self.run = wandb.init(project=project, entity=entity, name=name or os.path.basename(os.path.normpath(args.output_dir)),
-                              id=run_id, resume='allow' if run_id else None, mode=mode,
-                              dir=args.output_dir or None, config=vars(args))
+        kwargs = dict(project=project, entity=entity, name=name or os.path.basename(os.path.normpath(args.output_dir)),
+                      id=run_id, resume='allow' if run_id else None, dir=args.output_dir or None, config=vars(args))
+        try:
+            self.run = wandb.init(mode=mode, **kwargs)
+        except Exception as e:
+            if mode != 'online':
+                raise
+            # e.g. no network or an untrusted TLS certificate on the compute nodes: keep training, log locally,
+            # upload later with `wandb sync <output_dir>/wandb/offline-run-*`
+            print(f'W&B online init failed ({e}); falling back to offline mode')
+            try:
+                wandb.finish()
+            except Exception:
+                pass
+            mode = 'offline'
+            self.run = wandb.init(mode=mode, **kwargs)
         if id_file:
             with open(id_file, 'w') as f:
                 f.write(self.run.id)

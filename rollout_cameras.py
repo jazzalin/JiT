@@ -18,7 +18,7 @@ Baselines per step (k >= 2):
 
 Outputs (per EMA / CFG setting, under ema<e>/cfg<c>/):
   - <camera>/<t0>/I0_t0.png, truth_+<h>h.png, rollout_+<h>h_seed<s>.png, onestep_+<h>h_seed<s>.png
-  - grids/<camera>_<t0>.jpg: the real I0, then per step the truth, the rollouts and the one-step forecast
+  - grids/<camera>_<t0>.jpg: the real I0, then per step It_prev (input), the truth, the rollouts and the one-step forecast
   - metrics.json (per sample and step) and summary.json (per step means); the summary is also printed
 Metrics: PSNR against the truth, detail (high-frequency energy relative to the truth: < 1 blurrier, > 1 noisier),
 patch-border strength (1 = no visible patch grid) and mean brightness difference to the truth.
@@ -40,7 +40,8 @@ from PIL import Image
 
 from denoiser import Denoiser
 from photocast_dataloader import (Photocast2DDatasetZarr, get_photocast_transforms, camera_csv_path,
-                                  reference_from_cfg, select_references, reference_age_value)
+                                  reference_from_cfg, select_references, reference_age_value,
+                                  open_weather, weather_variables_from_cfg)
 from sample_cameras import resolve_checkpoint, to_unit, load_sample, annotated_grid, save_image
 
 
@@ -57,7 +58,7 @@ def get_args_parser():
     parser.add_argument('--num_cameras', default=4, type=int)
     parser.add_argument('--num_samples', default=4, type=int, help='Rollout start times per camera')
     parser.add_argument('--num_seeds', default=2, type=int, help='Rollouts per start time')
-    parser.add_argument('--steps', default=3, type=int, help='Rollout steps (3 x 2h = +2h, +4h, +6h)')
+    parser.add_argument('--steps', default=6, type=int, help='Rollout steps (6 x 1h = +1h, +2h, +3h, ...)')
     parser.add_argument('--start_hours', nargs=2, default=[6, 14], type=int,
                         help='Rollout start times (I0 at t0) between these hours of day, inclusive, as stored in '
                              'the camera csv; the default keeps the +6h targets in daylight for most of the year')
@@ -69,7 +70,17 @@ def get_args_parser():
     parser.add_argument('--seed', default=0, type=int)
     parser.add_argument('--no_reference', action='store_true',
                         help='Reference models: roll out without the clear-sky reference (black, age -1)')
+    parser.add_argument('--ref_fallback', default=None, choices=['none', 'prev24h'],
+                        help='Reference models, when no clear frame qualifies: none (black, age -1) or prev24h (the real '
+                             'frame 24h before the step target, i.e. It_prev, aged 24h - L from the step I0 time); '
+                             'default: data.reference.fallback of the config (as in training), else none')
     parser.add_argument('--no_onestep', action='store_true', help='Skip the one-step baseline (about 2x faster)')
+    parser.add_argument('--init', default='none', choices=['none', 'I0', 'I0_real', 'It_prev', 'Iref'],
+                        help='SDEdit-style start image, noised to --t_start: I0 = the step conditioning frame '
+                             '(the previous forecast within a rollout), I0_real = the real frame at t0, '
+                             'It_prev = the real frame 24h before the target, Iref = the reference frame')
+    parser.add_argument('--t_start', default=0.0, type=float,
+                        help='Start time of the sampling ODE for --init (0 = pure noise, 1 = the start image)')
     parser.add_argument('--no_quantize', action='store_true',
                         help='Feed the float forecast back as I0 (default: quantized to 8 bits, like a saved image)')
     parser.add_argument('--crop', default='center', choices=['center'],
@@ -122,7 +133,13 @@ def rollout_starts(ds, lead_min, steps, start_hours, start_times, num_samples, s
             chains.append(chain)
     if start_times:
         wanted = {pd.Timestamp(t.replace('_', ' ')) for t in start_times}
-        return [c for c in chains if pd.Timestamp(ds.times[ds.pairs[c[0], 1]]) in wanted]
+        kept = [c for c in chains if pd.Timestamp(ds.times[ds.pairs[c[0], 1]]) in wanted]
+        found = {pd.Timestamp(ds.times[ds.pairs[c[0], 1]]) for c in kept}
+        missing = sorted(t for t in wanted if t not in found)
+        if missing:
+            print('  WARNING {}: no complete {}-step chain at {}'.format(
+                ds.cam[:8], steps, ', '.join(t.strftime('%Y-%m-%d_%H:%M') for t in missing)))
+        return kept
     hours = pd.DatetimeIndex([ds.times[ds.pairs[c[0], 1]] for c in chains]).hour.to_numpy() if chains else np.array([])
     chains = [c for c, h in zip(chains, hours) if start_hours[0] <= h <= start_hours[1]]
     if not chains:
@@ -139,7 +156,7 @@ def load_reference_index(reference, camera):
     return pd.read_csv(path, usecols=['time', 'path', 'valid', 'sun_elev', 'clear_score'])
 
 
-def load_chain(ds, chain, seed, ref_index, reference, lead_min, use_reference):
+def load_chain(ds, chain, seed, ref_index, reference, lead_min, use_reference, fallback='none'):
     """
     Samples of every step of a rollout. With a reference, the clear frame is selected strictly before the rollout
     start t0 (not before each step's I0 time, as in training) by patching the dataset's per-sample selection.
@@ -157,11 +174,33 @@ def load_chain(ds, chain, seed, ref_index, reference, lead_min, use_reference):
                 ref_index, np.repeat(t0, len(chain)), targets, max_age_days=reference.get('max_age_days', 14),
                 tod_window_min=reference.get('tod_window_min', 60), quantile=reference.get('quantile', 0.9))
             assert np.array_equal(c_paths, ds.ref_paths), 'reference candidates differ from the dataset'
+        n_cand = len(ds.ref_paths)
+        fb_paths, fb_times = [], []
         for k, i in enumerate(chain):
             ds.ref_idx[i] = best[k]
             # age counted from the step's I0 time, t0 + (k-1)L, as the model saw it in training
             ds.ref_age[i] = reference_age_value(age[k] + k * lead_min / 1440.0) if best[k] >= 0 else -1.0
-        return [load_sample(ds, idx, seed) for idx in chain]
+            if best[k] < 0 and fallback == 'prev24h':
+                # the real frame 24h before the step's target (It_prev), strictly before t0 for K*L < 24h
+                prev = ds.pairs[i, 0]
+                ds.ref_idx[i] = n_cand + len(fb_paths)
+                fb_paths.append(ds.paths[prev])
+                fb_times.append(ds.times[prev])
+                ds.ref_age[i] = (reference['fallback_age'] if reference.get('fallback_age') is not None else
+                                 reference_age_value((ds.times[ds.pairs[i, 1]] - ds.times[prev]) / np.timedelta64(1, 'D')))
+        saved_c = (ds.ref_paths, ds.ref_times)
+        if fb_paths:
+            ds.ref_paths = np.concatenate([ds.ref_paths, np.array(fb_paths, dtype=np.bytes_)])
+            ds.ref_times = np.concatenate([ds.ref_times, np.array(fb_times).astype(ds.ref_times.dtype)])
+        try:
+            steps = [load_sample(ds, idx, seed) for idx in chain]
+        finally:
+            ds.ref_paths, ds.ref_times = saved_c
+        for k, smp in enumerate(steps):
+            smp['reference_fallback'] = bool(best[k] < 0 and fallback == 'prev24h')
+            if smp['reference_fallback'] and smp.get('reference_time'):
+                smp['reference_time'] += ' (24h fallback)'
+        return steps
     finally:
         for i, (r, a) in zip(chain, saved):
             ds.ref_idx[i], ds.ref_age[i] = r, a
@@ -216,7 +255,7 @@ def main(args):
     print('Steps:', ', '.join(lead_names), '| reference:', 'yes (selected before t0)' if use_reference else 'no')
     print('Output:', output_dir)
 
-    weather = xr.open_zarr(os.path.join(cfg['data']['weather_root_dir'], 'inca.zarr'), consolidated=True, chunks=None)
+    weather = open_weather(cfg)
 
     # rollouts of every camera: list of per-step samples
     data = []  # (camera, [sample step 1, ..., step K])
@@ -224,8 +263,9 @@ def main(args):
         try:
             ds = Photocast2DDatasetZarr(csv_file=camera_csv_path(cfg, camera), image_root_dir=cfg['data']['image_root_dir'],
                                         shared_weather_ds=weather, weather_scaler_file=cfg['data']['weather_scaler_file'],
+                                        weather_variables=weather_variables_from_cfg(cfg),
                                         viewshed_radius=cfg['data']['viewshed_radius'], img_transform=transform,
-                                        lead_times=cfg['data']['lead_times'], date_ranges=cfg['data'].get('date_ranges'),
+                                        lead_times=cfg['data']['lead_times'], date_ranges=cfg['data'].get('date_ranges'), minutes=cfg['data'].get('minutes'),
                                         native_size=native_size, reference=reference)
         except (FileNotFoundError, IndexError) as e:
             print('  skipping {}: {}'.format(camera, e))
@@ -236,7 +276,8 @@ def main(args):
             continue
         ref_index = load_reference_index(reference, camera) if use_reference else None
         for chain in chains:
-            steps = load_chain(ds, chain, args.seed, ref_index, reference, lead_min, use_reference)
+            steps = load_chain(ds, chain, args.seed, ref_index, reference, lead_min, use_reference,
+                               args.ref_fallback or (reference or {}).get('fallback', 'none'))
             data.append((camera, steps))
         print('  {}: {} rollouts from {}'.format(camera, len(chains),
                                                 ', '.join(s[0]['datetimes'][1] for _, s in data[-len(chains):])))
@@ -275,8 +316,14 @@ def main(args):
 
                     def forecast(cond_I0):
                         torch.manual_seed(args.seed * 1000 + k)  # same noise for the rollout and the one-step forecast
+                        x_init = None
+                        if args.init != 'none' and args.t_start > 0:
+                            if args.init == 'Iref':
+                                assert model.use_reference and use_reference, '--init Iref needs a reference model'
+                            x_init = {'I0': cond_I0, 'I0_real': rep(I0_real[None].to(device)),
+                                      'It_prev': rest[0], 'Iref': rest[-2] if model.use_reference else None}[args.init]
                         with torch.amp.autocast('cuda', dtype=torch.bfloat16):
-                            x = model.generate(cond_I0, rest[0], *rest[1:])
+                            x = model.generate(cond_I0, rest[0], *rest[1:], x_init=x_init, t_start=args.t_start)
                         x = x.float().clamp(-1, 1)
                         if not args.no_quantize:
                             x = torch.round((x + 1) * 127.5) / 127.5 - 1  # as if saved as an 8-bit image
@@ -306,6 +353,8 @@ def main(args):
                         save_image(to_unit(x_roll[s]).cpu(), os.path.join(sample_dir, 'rollout_{}_seed{}.png'.format(lead, args.seed + s)))
                         if x_one is not None:
                             save_image(to_unit(x_one[s]).cpu(), os.path.join(sample_dir, 'onestep_{}_seed{}.png'.format(lead, args.seed + s)))
+                    save_image(to_unit(It_prev[0]).cpu(), os.path.join(sample_dir, 'Itprev_{}.png'.format(lead)))
+                    rows.append(('It_prev {} (input)\n{}'.format(lead, smp['datetimes'][0]), [to_unit(It_prev[0]).cpu()]))
                     rows.append(('truth {}\n{}{}'.format(lead, smp['datetimes'][2],
                                                          '\nref {}'.format(smp.get('reference_time') or 'none') if use_reference else ''),
                                  [to_unit(It[0]).cpu()]))
@@ -342,7 +391,8 @@ def main(args):
                 json.dump(metrics, f, indent=1)
             with open(os.path.join(setting_dir, 'summary.json'), 'w') as f:
                 json.dump(dict(checkpoint=ckpt_path, ema=ema, cfg=cfg_scale, reference=use_reference,
-                               quantized=not args.no_quantize, steps=summary), f, indent=1)
+                               quantized=not args.no_quantize, init=args.init, t_start=args.t_start,
+                               steps=summary), f, indent=1)
 
             print('== EMA {} CFG {}: {} rollouts'.format(ema, cfg_scale, len(metrics)))
             print('   {:>5} | {:>8} {:>8} {:>8} | {:>6} {:>6} | {:>6} {:>6} | {:>6}'.format(
