@@ -332,7 +332,8 @@ class Photocast2DDatasetZarr(Dataset):
                  date_ranges=None,
                  native_size=None,
                  reference=None,
-                 minutes=None):
+                 minutes=None,
+                 compact=False):
         """
         Args:
             csv_file: Contains information on the timesteps available for training
@@ -357,6 +358,10 @@ class Photocast2DDatasetZarr(Dataset):
                 the target) instead, with ref_age from its true age (I0 - It_prev) or reference.fallback_age when set
             minutes: None keeps every frame; a list of minutes past the hour to keep, e.g. [0] for hourly frames
                 only (when the intra-hour images were not converted or were removed from image_root_dir)
+            compact: native field of view only. Frames (I0, It, It_prev, Iref) stay uint8 in [0, 255] and the angle /
+                view masks are a single row (C, 1, W), already in their final values; prepare_inputs turns a batch
+                into the model inputs on the GPU. About 4x less data per sample and no float conversion in the
+                data loader workers (the img_transform is skipped).
         """
         self.data = pd.read_csv(csv_file, index_col=0)
         self.data.index = pd.to_datetime(self.data["reference"])
@@ -424,6 +429,8 @@ class Photocast2DDatasetZarr(Dataset):
         self.cam = str(self.data["cam"].iloc[0])
 
         # Clear-sky reference frame of every sample (index into self.ref_paths, -1 for none)
+        assert not compact or native_size is not None, "compact samples are for native field of view data only"
+        self.compact = compact
         self.reference = reference
         if reference is not None:
             camera = os.path.splitext(os.path.basename(csv_file))[0]
@@ -560,12 +567,18 @@ class Photocast2DDatasetZarr(Dataset):
             H, W = self.native_size[0], self.width
             frames = tuple(F.resize(I, [H, W], interpolation=v2.InterpolationMode.BICUBIC, antialias=True)
                            for I in frames)
-            view_mask = F.to_image(torch.ones((1, H, W)))
             # azimuth of every column: the image spans `angle` degrees, North at column north * W
             azimuth = (torch.arange(W) - self.north * W) * (self.angle / 360.0) * (2 * torch.pi / W)
-            cos = torch.cos(azimuth).unsqueeze(0).expand(H, -1)
-            sin = torch.sin(azimuth).unsqueeze(0).expand(H, -1)
-            angle_mask = F.to_image((torch.stack([cos, sin, torch.zeros_like(sin)], dim=0) + 1.0) / 2.0)
+            if self.compact:
+                # one row, final values (what img_transform makes of the full masks): [cos, sin, 0], and the view
+                # mask through the same grayscale conversion (0.9999)
+                angle_mask = torch.stack([torch.cos(azimuth), torch.sin(azimuth), torch.zeros(W)])[:, None, :]
+                view_mask = F.rgb_to_grayscale(torch.ones((3, 1, W)))
+            else:
+                view_mask = F.to_image(torch.ones((1, H, W)))
+                cos = torch.cos(azimuth).unsqueeze(0).expand(H, -1)
+                sin = torch.sin(azimuth).unsqueeze(0).expand(H, -1)
+                angle_mask = F.to_image((torch.stack([cos, sin, torch.zeros_like(sin)], dim=0) + 1.0) / 2.0)
         else:
             # Expand panorama to 360 FOV, keeping track of the expanded region with a mask image
             _, H, W = F.get_dimensions(I0)
@@ -586,7 +599,7 @@ class Photocast2DDatasetZarr(Dataset):
             # Assuming North centered images, roll angle mask to have 0 at half-width
             angle_mask = F.to_image(torch.roll(angle_mask, int(W / 2)))
 
-        if self.img_transform is not None:
+        if self.img_transform is not None and not self.compact:
             assert all(isinstance(I, tv_tensors.Image) for I in (*frames, view_mask, angle_mask))
             # one call, so random crops are the same for every frame and mask
             *frames, view_mask, angle_mask = self.img_transform(*frames, view_mask, angle_mask)
@@ -675,6 +688,25 @@ def camera_csv_path(cfg, camera):
             return path
     return os.path.join(cfg['data']['image_root_dir'], "images", CAMERA_CSV_DIRS[0], f"{camera}.csv")
 
+def frames_to_float(x):
+    """uint8 frames of compact samples in [0, 255] -> float in [-1, 1] (as ToDtype + Normalize); floats unchanged"""
+    return x.float() / 127.5 - 1.0 if x.dtype == torch.uint8 else x
+
+
+def prepare_inputs(tensors):
+    """
+    Model inputs from a batch of (I0, It, It_prev, w0, wt, wt_prev, angle_mask, view_mask[, Iref, ref_age]), on the
+    device: uint8 frames of compact samples to [-1, 1], single-row masks (N, C, 1, W) expanded to the frame height.
+    Batches of regular (float, full-size) samples pass through unchanged.
+    """
+    tensors = [frames_to_float(t) for t in tensors]
+    H = tensors[0].shape[-2]
+    for k in (6, 7):  # angle_mask, view_mask
+        if tensors[k].shape[-2] == 1 and H > 1:
+            tensors[k] = tensors[k].expand(-1, -1, H, -1)
+    return tensors
+
+
 def get_photocast_dataloader(cfg):
     """
     Training dataset over all cameras in cfg["data"]["train"], with the weather zarr store opened once
@@ -713,7 +745,8 @@ def get_photocast_dataloader(cfg):
                                        date_ranges=cfg["data"].get("date_ranges"),
                                        minutes=cfg["data"].get("minutes"),
                                        native_size=native_size,
-                                       reference=reference)
+                                       reference=reference,
+                                       compact=native_size is not None and cfg["data"].get("compact_samples", True))
             )
             cameras.append(camera)
         except IndexError as e:

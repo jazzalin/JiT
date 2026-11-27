@@ -13,6 +13,7 @@ import cv2
 
 import util.misc as misc
 import util.lr_sched as lr_sched
+from photocast_dataloader import prepare_inputs, frames_to_float
 import torch_fidelity
 import copy
 
@@ -53,6 +54,7 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
         data_wait += time.time() - step_end
         # (I0, It, It_prev, w0, wt, wt_prev, angle_mask, view_mask[, Iref, ref_age])
         tensors = [t.to(device, non_blocking=True) for t in (*batch["tensors"], *batch.get("reference", ()))]
+        tensors = prepare_inputs(tensors)  # compact samples: uint8 frames to [-1, 1], single-row masks expanded
         # per iteration (instead of per epoch) lr scheduler
         lr_sched.adjust_learning_rate(optimizer, data_iter_step / len(data_loader) + epoch, args)
 
@@ -157,8 +159,9 @@ def evaluate(model_without_ddp, dataset, args, epoch, batch_size=64, log_writer=
         sampled_images = [None] * len(samples)
         for g, members in enumerate(groups.values()):
             batch = default_collate([samples[j] for j in members])
-            I0, It, It_prev, w0, wt, wt_prev, angle_mask, view_mask = [t.cuda() for t in batch["tensors"]]
-            reference = [t.cuda() for t in batch.get("reference", ())]  # (Iref, ref_age) for reference models
+            tensors = prepare_inputs([t.cuda() for t in (*batch["tensors"], *batch.get("reference", ()))])
+            I0, It, It_prev, w0, wt, wt_prev, angle_mask, view_mask = tensors[:8]
+            reference = tensors[8:]  # (Iref, ref_age) for reference models
             # fixed noise per batch so samples are comparable across epochs; fork_rng leaves the training RNG untouched
             with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
                 torch.manual_seed(args.seed + world_size * i + local_rank + 1000003 * g)
@@ -184,7 +187,7 @@ def evaluate(model_without_ddp, dataset, args, epoch, batch_size=64, log_writer=
                     frames = (samples[b_id]["reference"][0],) + frames
                 nrow = len(frames) + 1
                 for frame in frames:
-                    grid_images.append(((frame.float() + 1) / 2).clamp(0, 1))
+                    grid_images.append(((frames_to_float(frame).float() + 1) / 2).clamp(0, 1))
                 grid_images.append(sampled_images[b_id].clamp(0, 1))
             gen_img = np.round(np.clip(sampled_images[b_id].numpy().transpose([1, 2, 0]) * 255, 0, 255))
             gen_img = gen_img.astype(np.uint8)[:, :, ::-1]
