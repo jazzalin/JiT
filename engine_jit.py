@@ -55,11 +55,12 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
         # (I0, It, It_prev, w0, wt, wt_prev, angle_mask, view_mask[, Iref, ref_age])
         tensors = [t.to(device, non_blocking=True) for t in (*batch["tensors"], *batch.get("reference", ()))]
         tensors = prepare_inputs(tensors)  # compact samples: uint8 frames to [-1, 1], single-row masks expanded
+        lead = batch["lead"].to(device, non_blocking=True)  # It - I0 in hours (used by --lead_input models)
         # per iteration (instead of per epoch) lr scheduler
         lr_sched.adjust_learning_rate(optimizer, data_iter_step / len(data_loader) + epoch, args)
 
         with torch.amp.autocast('cuda', dtype=torch.bfloat16):
-            loss = model(*tensors)
+            loss = model(*tensors, lead=lead)
 
         loss_value = loss.item()
         if not math.isfinite(loss_value):
@@ -141,8 +142,8 @@ def evaluate(model_without_ddp, dataset, args, epoch, batch_size=64, log_writer=
     if misc.is_main_process():
         with open(save_folder + "-preview.json", "w") as f:
             previews = [dataset[int(k)] for k in preview_idx[:min(args.grid_size, args.num_images)]]
-            json.dump([{"view": p["view"], "datetimes": p["datetimes"], "reference": p.get("reference_time")}
-                       for p in previews], f, indent=2)
+            json.dump([{"view": p["view"], "datetimes": p["datetimes"], "reference": p.get("reference_time"),
+                        "i0_stale_h": int(p.get("i0_stale_h", 0))} for p in previews], f, indent=2)
 
     grid_images = []
     for i in range(num_steps):
@@ -162,11 +163,12 @@ def evaluate(model_without_ddp, dataset, args, epoch, batch_size=64, log_writer=
             tensors = prepare_inputs([t.cuda() for t in (*batch["tensors"], *batch.get("reference", ()))])
             I0, It, It_prev, w0, wt, wt_prev, angle_mask, view_mask = tensors[:8]
             reference = tensors[8:]  # (Iref, ref_age) for reference models
+            lead = batch["lead"].cuda()
             # fixed noise per batch so samples are comparable across epochs; fork_rng leaves the training RNG untouched
             with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
                 torch.manual_seed(args.seed + world_size * i + local_rank + 1000003 * g)
                 with torch.amp.autocast('cuda', dtype=torch.bfloat16):
-                    x = model_without_ddp.generate(I0, It_prev, w0, wt, wt_prev, angle_mask, view_mask, *reference)
+                    x = model_without_ddp.generate(I0, It_prev, w0, wt, wt_prev, angle_mask, view_mask, *reference, lead=lead)
             # denormalize images
             x = ((x.float() + 1) / 2).detach().cpu()
             for j, img in zip(members, x):

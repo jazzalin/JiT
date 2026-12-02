@@ -238,7 +238,8 @@ class JiT(nn.Module):
         cylindrical=False,
         turn_tokens=48,
         fused_attn=False,
-        grad_ckpt=False
+        grad_ckpt=False,
+        lead_input=False
     ):
         super().__init__()
         # recompute each block's activations in the backward pass instead of storing them (saves memory, ~30% slower)
@@ -261,6 +262,10 @@ class JiT(nn.Module):
 
         # time embed
         self.t_embedder = TimestepEmbedder(hidden_size)
+
+        # lead time (It - I0, hours) embed, added to the adaLN conditioning like the time embedding. Its output layer
+        # starts at zero, so a model initialised from one without it (init_from) starts out unchanged
+        self.lead_embedder = TimestepEmbedder(hidden_size) if lead_input else None
 
         # linear embed of the noisy image channel-concatenated with the conditioning frames
         self.x_embedder = BottleneckPatchEmbed(self.input_size, patch_size, in_channels + cond_channels, bottleneck_dim, hidden_size, bias=True,
@@ -345,6 +350,10 @@ class JiT(nn.Module):
 
         nn.init.normal_(self.t_embedder.mlp[0].weight, std=0.02)
         nn.init.normal_(self.t_embedder.mlp[2].weight, std=0.02)
+        if self.lead_embedder is not None:
+            nn.init.normal_(self.lead_embedder.mlp[0].weight, std=0.02)
+            nn.init.constant_(self.lead_embedder.mlp[2].weight, 0)
+            nn.init.constant_(self.lead_embedder.mlp[2].bias, 0)
 
         # Zero-out adaLN modulation layers:
         for block in self.blocks:
@@ -373,7 +382,7 @@ class JiT(nn.Module):
         imgs = x.reshape(shape=(x.shape[0], c, h * p, w * p))
         return imgs
 
-    def forward(self, x, t, cond, w, w_drop=None, angles=None):
+    def forward(self, x, t, cond, w, w_drop=None, angles=None, lead=None):
         """
         x: (N, C, H, W) noisy image
         t: (N,)
@@ -381,6 +390,7 @@ class JiT(nn.Module):
         w: (N, T, C_w, H_w, W_w) weather fields at T times
         w_drop: (N,) bool, samples whose weather is replaced by the null weather tokens
         angles: (N, W) azimuth in radians of every column (cylindrical models only)
+        lead: (N,) lead time It - I0 in hours (models with lead_input only)
         """
         grid_size = (x.shape[-2] // self.patch_size, x.shape[-1] // self.patch_size)
         # weather tokens (shared embedder per time + spatial and time-slot embeddings), pooled into the time embedding for adaLN
@@ -391,6 +401,9 @@ class JiT(nn.Module):
             w_tokens = torch.where(w_drop.view(-1, 1, 1), self.w_null.to(w_tokens.dtype), w_tokens)
         t_emb = self.t_embedder(t)
         c = t_emb + w_tokens.mean(dim=1)
+        if self.lead_embedder is not None:
+            assert lead is not None, "the model takes the lead time: pass lead (hours, one per sample)"
+            c = c + self.lead_embedder(lead.reshape(-1).to(t.dtype))
 
         # forward JiT
         x = self.x_embedder(torch.cat([x, cond], dim=1))

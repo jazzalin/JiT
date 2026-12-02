@@ -55,9 +55,23 @@ trainer:
   precision: bf16-mixed
 
 data:
-  lead_times: 
+  # lead times It - I0 in minutes, from lead_times[0] to lead_times[1] in steps of lead_time_interval: +1h and +2h.
+  # Train with --lead_input so the model knows which one it forecasts. lead_weights repeats the triples of a lead
+  # ({minutes: repeat}): +2h is drawn twice as often as +1h (2/3 of the samples), since rollouts step by 2h.
+  # Rollouts of a model without the lead input trained on one lead need --step_min <that lead>.
+  lead_times:
     - 60
-    - 60
+    - 120
+  lead_time_interval: 60
+  lead_weights:
+    120: 2
+  # stale I0 (training only): with probability prob, I0 is the frame 1 to max_hours hours earlier, while the weather
+  # w0, the lead time and the other inputs stay at the true I0 time. The image then lags the weather, as the model's own
+  # forecasts do in a rollout, so the model learns to draw a weather change that has not reached I0 yet.
+  stale_i0:
+    enabled: true
+    prob: 0.15
+    max_hours: 2
   # images kept for training/evaluation, [start, end] inclusive (the weather for 2024-12-29 is broken)
   date_ranges:
     - ['2024-01-01 00:00:00', '2024-12-28 23:59:59']
@@ -369,7 +383,12 @@ data:
   weather_root_dir: ./data/weather/kenda
   weather_zarr: kenda.zarr
   weather_scaler_file: ./data/weather/kenda/2024_2025_mean_and_std.npz
-  dem_file: ./data/dem/DEM_1000m_CH03.nc
+  # elevation (1 km DEM) on the weather grid, from scripts/dem_to_zarr.py: its crop around the camera (same cells as
+  # the weather crop, normalised to [0, 1] over 0-4545 m) is appended as the last weather channel of every time step.
+  # Models record it (args.use_dem): evaluation scripts load it only for checkpoints trained with it.
+  dem:
+    enabled: true
+    path: ./data/weather/kenda/dem.zarr
   weather_variables: 
   - T_2M
   - TD_2M

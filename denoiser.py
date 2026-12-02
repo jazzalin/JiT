@@ -25,7 +25,10 @@ class Denoiser(nn.Module):
             turn_tokens=getattr(args, 'turn_tokens', None) or 48,
             fused_attn=getattr(args, 'fused_attn', False),
             grad_ckpt=getattr(args, 'grad_ckpt', False),
+            # lead time input (It - I0 in hours), for models trained on several lead times (--lead_input)
+            lead_input=getattr(args, 'use_lead', False),
         )
+        self.use_lead = getattr(args, 'use_lead', False)
         self.img_size = self.net.input_size  # (H, W)
 
         self.P_mean = args.P_mean
@@ -108,7 +111,7 @@ class Denoiser(nn.Module):
         z = torch.randn(n, device=device) * self.P_std + self.P_mean
         return torch.sigmoid(z)
 
-    def forward(self, I0, It, It_prev, w0, wt, wt_prev, angle_mask, view_mask, Iref=None, ref_age=None):
+    def forward(self, I0, It, It_prev, w0, wt, wt_prev, angle_mask, view_mask, Iref=None, ref_age=None, lead=None):
         x = It
         w_drop = None
         if self.training:
@@ -124,7 +127,7 @@ class Denoiser(nn.Module):
         z = t * x + (1 - t) * e
         v = (x - z) / (1 - t).clamp_min(self.t_eps)
 
-        x_pred = self.net(z, t.flatten(), cond, w, w_drop, angles=self.column_angles(cond))
+        x_pred = self.net(z, t.flatten(), cond, w, w_drop, angles=self.column_angles(cond), lead=lead)
         v_pred = (x_pred - z) / (1 - t).clamp_min(self.t_eps)
 
         # l2 loss over the valid field of view only: view_mask is normalized to [-1, 1] with the image
@@ -138,12 +141,15 @@ class Denoiser(nn.Module):
 
     @torch.no_grad()
     def generate(self, I0, It_prev, w0, wt, wt_prev, angle_mask, view_mask, Iref=None, ref_age=None,
-                 x_init=None, t_start=0.0):
+                 x_init=None, t_start=0.0, lead=None):
         """Samples It given the conditioning frames and weather (and the reference frame for reference models).
 
         SDEdit-style start: with x_init (an image in [-1, 1]) and t_start in (0, 1), sampling starts from
         z = t_start * x_init + (1 - t_start) * noise, i.e. x_init noised to time t_start, and integrates
-        from t_start to 1. The number of steps is scaled by (1 - t_start) to keep the step size unchanged."""
+        from t_start to 1. The number of steps is scaled by (1 - t_start) to keep the step size unchanged.
+
+        lead: (N,) lead time It - I0 in hours, for models with the lead input (use_lead)."""
+        assert lead is not None or not self.use_lead, 'the model takes the lead time: pass lead (hours, one per sample)'
         cond, w = self.make_conditioning(I0, It_prev, w0, wt, wt_prev, angle_mask, view_mask, Iref, ref_age)
         device = I0.device
         bsz = I0.size(0)
@@ -168,16 +174,16 @@ class Denoiser(nn.Module):
         for i in range(steps - 1):
             t = timesteps[i]
             t_next = timesteps[i + 1]
-            z = stepper(z, t, t_next, cond, w)
+            z = stepper(z, t, t_next, cond, w, lead)
         # last step euler
-        z = self._euler_step(z, timesteps[-2], timesteps[-1], cond, w)
+        z = self._euler_step(z, timesteps[-2], timesteps[-1], cond, w, lead)
         return z
 
     @torch.no_grad()
-    def _forward_sample(self, z, t, cond, w):
+    def _forward_sample(self, z, t, cond, w, lead=None):
         """Velocity at (z, t), with weather CFG when cfg_scale != 1. t: (N, 1, 1, 1)"""
         if self.cfg_scale == 1.0:
-            x_pred = self.net(z, t.flatten(), cond, w, angles=self.column_angles(cond))
+            x_pred = self.net(z, t.flatten(), cond, w, angles=self.column_angles(cond), lead=lead)
             return (x_pred - z) / (1.0 - t).clamp_min(self.t_eps)
 
         # conditional and null-weather predictions in one batch
@@ -185,22 +191,23 @@ class Denoiser(nn.Module):
         w_drop = torch.arange(2 * n, device=z.device) >= n
         angles = self.column_angles(cond)
         x_pred = self.net(torch.cat([z, z]), t.flatten().repeat(2), torch.cat([cond, cond]), torch.cat([w, w]), w_drop,
-                          angles=None if angles is None else torch.cat([angles, angles]))
+                          angles=None if angles is None else torch.cat([angles, angles]),
+                          lead=None if lead is None else torch.cat([lead, lead]))
         v_cond, v_uncond = ((x_pred - torch.cat([z, z])) / (1.0 - t.repeat(2, 1, 1, 1)).clamp_min(self.t_eps)).chunk(2)
         return v_uncond + self.cfg_scale * (v_cond - v_uncond)
 
     @torch.no_grad()
-    def _euler_step(self, z, t, t_next, cond, w):
-        v_pred = self._forward_sample(z, t, cond, w)
+    def _euler_step(self, z, t, t_next, cond, w, lead=None):
+        v_pred = self._forward_sample(z, t, cond, w, lead)
         z_next = z + (t_next - t) * v_pred
         return z_next
 
     @torch.no_grad()
-    def _heun_step(self, z, t, t_next, cond, w):
-        v_pred_t = self._forward_sample(z, t, cond, w)
+    def _heun_step(self, z, t, t_next, cond, w, lead=None):
+        v_pred_t = self._forward_sample(z, t, cond, w, lead)
 
         z_next_euler = z + (t_next - t) * v_pred_t
-        v_pred_t_next = self._forward_sample(z_next_euler, t_next, cond, w)
+        v_pred_t_next = self._forward_sample(z_next_euler, t_next, cond, w, lead)
 
         v_pred = 0.5 * (v_pred_t + v_pred_t_next)
         z_next = z + (t_next - t) * v_pred

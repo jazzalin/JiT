@@ -13,7 +13,10 @@ import xarray as xr
 from tqdm import tqdm
 import os
 
-def normalize_dem(dem, dem_min=0, dem_max=4545):
+DEM_MIN, DEM_MAX = 0.0, 4545.0  # metres, global DEM scaling (highest Swiss summit about 4634 m, at 1 km cells 4545 m)
+
+
+def normalize_dem(dem, dem_min=DEM_MIN, dem_max=DEM_MAX):
     """Apply global normalization to DEM"""
 
     norm_dem = (dem - dem_min) / (dem_max - dem_min)
@@ -47,12 +50,16 @@ def get_local_coordinates(coords, src_crs="4326", dst_crs="21781"):
 
     return np.array(xy_coords).T
 
-def generate_training_three_tuples(dataset, lead_times=[0, 360], lead_time_interval=10, weighted=False, reference_times=[(-1, "D")]):
+def generate_training_three_tuples(dataset, lead_times=[0, 360], lead_time_interval=10, weighted=False, reference_times=[(-1, "D")],
+                                   lead_weights=None):
     """
     Generate 3-tuples comprising:
     - a conditioning image It_prev 24h (24 * 6 * 10 minutes) before the target time
     - a conditioning image I0 lead_time before the target time
     - the image at the target time
+    for every lead time from lead_times[0] to lead_times[1] (minutes) in steps of lead_time_interval.
+    lead_weights: {lead in minutes: integer repeat}, e.g. {120: 2} lists every +2h triple twice so that uniform
+    sampling draws it twice as often (leads not listed: 1)
     """
 
     triples = []
@@ -62,7 +69,8 @@ def generate_training_three_tuples(dataset, lead_times=[0, 360], lead_time_inter
         start = dataset.data.loc[dataset.data.loc[intersection].index + pd.Timedelta(1440-lead, 'min')]["rowid"]
         prev = dataset.data.loc[intersection]["rowid"]
         lead_triples = np.concatenate([prev.values[..., np.newaxis], start.values[..., np.newaxis], end.values[..., np.newaxis]], axis=1)
-        triples.append(lead_triples)
+        repeat = int((lead_weights or {}).get(lead, 1))
+        triples.extend([lead_triples] * repeat)
     
     idx_tuple = np.concatenate(triples)
 
@@ -333,7 +341,11 @@ class Photocast2DDatasetZarr(Dataset):
                  native_size=None,
                  reference=None,
                  minutes=None,
-                 compact=False):
+                 compact=False,
+                 dem=None,
+                 lead_time_interval=10,
+                 lead_weights=None,
+                 stale_i0=None):
         """
         Args:
             csv_file: Contains information on the timesteps available for training
@@ -362,6 +374,17 @@ class Photocast2DDatasetZarr(Dataset):
                 view masks are a single row (C, 1, W), already in their final values; prepare_inputs turns a batch
                 into the model inputs on the GPU. About 4x less data per sample and no float conversion in the
                 data loader workers (the img_transform is skipped).
+            dem: None, or the elevation (xarray.DataArray, metres, dims (y, x)) on the weather grid (open_dem). Its
+                crop around the camera (the weather crop's bbox) is cut once, normalised (normalize_dem, NaN -> 0)
+                and appended as the last channel of every normalised weather time step (w0, wt, wt_prev).
+            lead_time_interval: step in minutes between the lead times of lead_times (60 for hourly frames)
+            lead_weights: {lead in minutes: integer repeat} (see generate_training_three_tuples)
+            stale_i0: None, or a dict {prob, max_hours} for training: with probability prob, the I0 image is replaced
+                by the frame k hours earlier (k uniform in 1..max_hours, when that frame exists), while the weather w0,
+                the lead time and every other input stay those of the true I0 time. The model then sees an I0 that
+                lags the weather, as its own forecasts do in a rollout, and learns to draw the weather change that has
+                not reached the image yet instead of persisting I0. Samples hold "i0_stale_h" (0 = real I0).
+        Samples also hold "lead": the lead time It - I0 in hours (a float32 scalar tensor).
         """
         self.data = pd.read_csv(csv_file, index_col=0)
         self.data.index = pd.to_datetime(self.data["reference"])
@@ -402,13 +425,18 @@ class Photocast2DDatasetZarr(Dataset):
 
         self.std_scaler = np.stack(weather_std, axis=0)
 
+        # Static elevation crop of the camera, (1, H_w, W_w), cut once
+        self.dem_crop = self.get_dem_crop(dem) if dem is not None else None
+
         self.img_transform = img_transform
         self.tf_expand = PanoramaExpand(angle=self.data["angle"].iloc[0])
         self.tf_roll = PanoramaNorthRoll(angle=self.data["angle"].iloc[0], heading=self.data["north"].iloc[0])
         self.w_transform = w_transform
 
         # Generate index
-        self.pairs, self.dst = generate_training_three_tuples(self, lead_times=lead_times, reference_times=reference_times)
+        self.pairs, self.dst = generate_training_three_tuples(self, lead_times=lead_times, reference_times=reference_times,
+                                                              lead_time_interval=lead_time_interval, lead_weights=lead_weights)
+        self.stale_i0 = stale_i0
 
         # Native field of view: one width per camera, so that every frame of the camera has the same size
         self.native_size = native_size
@@ -427,6 +455,9 @@ class Photocast2DDatasetZarr(Dataset):
         self.paths = self.data["path"].to_numpy(dtype=str).astype(np.bytes_)  # fixed-width bytes, 1 byte per character
         self.times = self.data.index.to_numpy()
         self.cam = str(self.data["cam"].iloc[0])
+        # frame lookup by time (stale I0): sorted times and their rows
+        self.time_order = np.argsort(self.times, kind="stable")
+        self.sorted_times = self.times[self.time_order]
 
         # Clear-sky reference frame of every sample (index into self.ref_paths, -1 for none)
         assert not compact or native_size is not None, "compact samples are for native field of view data only"
@@ -481,21 +512,42 @@ class Photocast2DDatasetZarr(Dataset):
         return bbox
 
     def get_dem_crop(self, dem):
-        """Get DEM crop based on viewshed radius
+        """Normalised DEM crop (1, H_w, W_w) on the same cells as the weather crop (get_weather_crop)
 
         Args:
-            dem (xarray.Dataset): dem dataset containing 'DEM' variable
+            dem (xarray.DataArray): elevation in metres with dims (y, x) on the weather grid (open_dem)
         """
 
-        dem = dem.sel(
-            chx=slice(self.bbox[0], self.bbox[2]),
-            chy=slice(self.bbox[1], self.bbox[3])
-        ).DEM.values
+        crop = dem.sel(x=slice(self.bbox[0], self.bbox[2]), y=slice(self.bbox[1], self.bbox[3]))
+        grid = self._weather_ds.sel(x=slice(self.bbox[0], self.bbox[2]), y=slice(self.bbox[1], self.bbox[3]))
+        assert np.array_equal(crop.x.values, grid.x.values) and np.array_equal(crop.y.values, grid.y.values), \
+            "the DEM grid does not match the weather grid around bbox {}: regrid it (scripts/dem_to_zarr.py)".format(self.bbox)
+        values = crop.transpose("y", "x").values.astype(np.float32)
 
-        # Invert y-axis to have N pointing up
-        dem = torch.flip(torch.Tensor(dem), dims=(0,))
+        # Invert y-axis to have N pointing up (as the weather); cells without elevation (outside the DEM) -> 0 m
+        dem = torch.flip(torch.from_numpy(values), dims=(0,))
+        return normalize_dem(dem).nan_to_num(0.0)[None]
 
-        return dem
+    def stale_frame(self, I0_idx):
+        """(row of the image used as I0, its age in hours): with probability stale_i0.prob the frame k hours before
+        I0 (k uniform in 1..max_hours) when it exists, else I0 itself (age 0)"""
+        if not self.stale_i0 or torch.rand(()).item() >= self.stale_i0.get("prob", 0.0):
+            return I0_idx, 0
+        k = int(torch.randint(1, int(self.stale_i0.get("max_hours", 2)) + 1, ()).item())
+        t = self.times[I0_idx] - np.timedelta64(k, "h")
+        j = int(np.searchsorted(self.sorted_times, t))
+        if j < len(self.sorted_times) and self.sorted_times[j] == t:
+            return int(self.time_order[j]), k
+        return I0_idx, 0
+
+    def prepare_weather(self, w):
+        """Model input of a raw weather crop (get_weather_crop): normalised (with the NaN mask channel), then the
+        DEM channel when the dataset has one"""
+        if self.w_transform:
+            w = normalize_weather(w, self.std_scaler)
+        if self.dem_crop is not None:
+            w = torch.cat([w, self.dem_crop], dim=0)
+        return w
 
     def get_weather_crop(self, dt):
         """Get weather crop based on viewshed radius
@@ -530,9 +582,13 @@ class Photocast2DDatasetZarr(Dataset):
 
         It_prev_idx, I0_idx, It_idx = self.pairs[index]
 
+        # Stale I0 (training augmentation): the image of an earlier frame, everything else at the true I0 time.
+        # torch RNG: seeded per data loader worker (numpy is not)
+        I0_img_idx, stale_h = self.stale_frame(I0_idx)
+
         # Load images: prev image (24h before target), current image, target image
         It_prev = F.to_image(Img.open(os.path.join(self.image_root_dir, self.paths[It_prev_idx].decode())))
-        I0 = F.to_image(Img.open(os.path.join(self.image_root_dir, self.paths[I0_idx].decode())))
+        I0 = F.to_image(Img.open(os.path.join(self.image_root_dir, self.paths[I0_img_idx].decode())))
         It = F.to_image(Img.open(os.path.join(self.image_root_dir, self.paths[It_idx].decode())))
 
         # Clear-sky reference frame, black (-1 after normalization) when none qualifies
@@ -608,15 +664,14 @@ class Photocast2DDatasetZarr(Dataset):
 
         I0, It, It_prev = frames[:3]
 
-        if self.w_transform:
-            w0 = normalize_weather(w0, self.std_scaler)
-            wt = normalize_weather(wt, self.std_scaler)
-            wt_prev = normalize_weather(wt_prev, self.std_scaler)
+        w0, wt, wt_prev = (self.prepare_weather(w) for w in (w0, wt, wt_prev))
 
         sample = {}
         sample["tensors"] = (I0, It, It_prev, w0, wt, wt_prev, angle_mask, view_mask)
         sample["view"] = self.cam
         sample["datetimes"] = [dt.strftime('%Y-%m-%d_%H:%M') for dt in times]
+        sample["lead"] = torch.tensor((times[2] - times[1]) / pd.Timedelta(1, "h"), dtype=torch.float32)
+        sample["i0_stale_h"] = stale_h
         if self.reference is not None:
             sample["reference"] = (frames[3], ref_age)
             sample["reference_time"] = ref_time
@@ -679,6 +734,35 @@ def open_weather(cfg):
 def weather_variables_from_cfg(cfg):
     return cfg["data"].get("weather_variables") or list(INCA_VARIABLES)
 
+
+def stale_i0_from_cfg(cfg):
+    """Stale-I0 augmentation settings (data.stale_i0 in the config, training only), None when absent or not enabled"""
+    stale = cfg["data"].get("stale_i0")
+    if not stale or not stale.get("enabled", True) or stale.get("prob", 0.0) <= 0:
+        return None
+    return stale
+
+
+def dem_from_cfg(cfg):
+    """DEM settings (data.dem in the config), None when absent or not enabled"""
+    dem = cfg["data"].get("dem")
+    if not dem or not dem.get("enabled", True):
+        return None
+    return dem
+
+
+def open_dem(cfg, required=False):
+    """
+    Elevation (xarray.DataArray in metres, dims (y, x), on the weather grid) from the zarr store data.dem.path
+    (made by scripts/dem_to_zarr.py), loaded into memory once and shared by every camera; None when data.dem is not
+    enabled. required: the model was trained with the DEM, so it must be configured.
+    """
+    dem = dem_from_cfg(cfg)
+    if dem is None:
+        assert not required, "the model takes the DEM as a weather channel: enable data.dem in the config"
+        return None
+    return xr.open_zarr(dem["path"], consolidated=True)["DEM"].load()
+
 CAMERA_CSV_DIRS = ("2026-11-25_train_cams", "2026-11-25_test_cams")  # searched in order (test: held-out cameras)
 
 def camera_csv_path(cfg, camera):
@@ -709,8 +793,8 @@ def prepare_inputs(tensors):
 
 def get_photocast_dataloader(cfg):
     """
-    Training dataset over all cameras in cfg["data"]["train"], with the weather zarr store opened once
-    and shared by every camera. Samples are dicts with
+    Training dataset over all cameras in cfg["data"]["train"], with the weather zarr store (and the DEM, data.dem)
+    opened once and shared by every camera. Samples are dicts with
     "tensors": (I0, It, It_prev, w0, wt, wt_prev, angle_mask, view_mask), and with data.reference enabled
     "reference": (Iref, ref_age).
     With train_crop "native", every camera has its own width and dataset.widths holds the width of every sample
@@ -726,6 +810,7 @@ def get_photocast_dataloader(cfg):
     reference = reference_from_cfg(cfg)
 
     shared_weather = open_weather(cfg)
+    dem = open_dem(cfg)
 
     datasets = []
     cameras = []
@@ -746,7 +831,11 @@ def get_photocast_dataloader(cfg):
                                        minutes=cfg["data"].get("minutes"),
                                        native_size=native_size,
                                        reference=reference,
-                                       compact=native_size is not None and cfg["data"].get("compact_samples", True))
+                                       compact=native_size is not None and cfg["data"].get("compact_samples", True),
+                                       dem=dem,
+                                       lead_time_interval=cfg["data"].get("lead_time_interval", 10),
+                                       lead_weights=cfg["data"].get("lead_weights"),
+                                       stale_i0=stale_i0_from_cfg(cfg))
             )
             cameras.append(camera)
         except IndexError as e:
@@ -755,8 +844,17 @@ def get_photocast_dataloader(cfg):
 
     dataset = torch.utils.data.ConcatDataset(datasets)
     dataset.cameras = cameras
+    dataset.use_dem = dem is not None
     dataset.widths = np.concatenate([np.full(len(d), d.width) for d in datasets]) if native_size is not None else None
     print(f"Loaded {len(cameras)}/{len(cfg['data']['train'])} cameras, {len(dataset)} samples")
+    if dem is not None:
+        print(f"DEM from {dem_from_cfg(cfg)['path']}: one extra weather channel per time step")
+    leads = np.concatenate([(d.times[d.pairs[:, 2]] - d.times[d.pairs[:, 1]]) / np.timedelta64(1, "m") for d in datasets])
+    values, counts = np.unique(leads, return_counts=True)
+    print("Lead times: " + ", ".join(f"+{v / 60:g}h {100 * c / max(len(leads), 1):.0f}%" for v, c in zip(values, counts)))
+    stale = stale_i0_from_cfg(cfg)
+    if stale is not None:
+        print(f"Stale I0: with probability {stale['prob']}, I0 replaced by the frame 1-{stale.get('max_hours', 2)}h earlier")
     for camera, d in zip(cameras, datasets):
         print(f"  {camera}  {len(d)} samples ({len(d.data)} images)" + (f", width {d.width}" if d.width else "")
               + (f", reference for {100 * d.ref_fraction:.0f}% (clear frame {100 * d.clear_fraction:.0f}%)"

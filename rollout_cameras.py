@@ -1,6 +1,7 @@
 """
-Autoregressive rollouts: forecasts at +L, +2L, ..., +K*L (L = the training lead time, data.lead_times, e.g. 2h),
-each step conditioned on the previous step's forecast as I0.
+Autoregressive rollouts: forecasts at +L, +2L, ..., +K*L (L = --step_min, by default the training lead time
+data.lead_times, or its longest lead when the model was trained on several), each step conditioned on the previous
+step's forecast as I0. Models with the lead input (--lead_input) are told the step L.
 
 Step k (k = 1..K) is built like a training sample whose I0 time is t0 + (k-1)L and target time t0 + kL:
   - I0: the real frame at t0 for step 1, the (8-bit quantized) forecast of step k-1 afterwards
@@ -41,7 +42,7 @@ from PIL import Image
 from denoiser import Denoiser
 from photocast_dataloader import (Photocast2DDatasetZarr, get_photocast_transforms, camera_csv_path,
                                   reference_from_cfg, select_references, reference_age_value,
-                                  open_weather, weather_variables_from_cfg)
+                                  open_weather, open_dem, weather_variables_from_cfg)
 from sample_cameras import resolve_checkpoint, to_unit, load_sample, annotated_grid, save_image
 
 
@@ -59,6 +60,9 @@ def get_args_parser():
     parser.add_argument('--num_samples', default=4, type=int, help='Rollout start times per camera')
     parser.add_argument('--num_seeds', default=2, type=int, help='Rollouts per start time')
     parser.add_argument('--steps', default=6, type=int, help='Rollout steps (6 x 1h = +1h, +2h, +3h, ...)')
+    parser.add_argument('--step_min', default=None, type=int,
+                        help='Rollout step in minutes (default: data.lead_times when it is one lead, else its longest '
+                             'lead). A step other than the training lead needs a --lead_input model trained on it')
     parser.add_argument('--start_hours', nargs=2, default=[6, 14], type=int,
                         help='Rollout start times (I0 at t0) between these hours of day, inclusive, as stored in '
                              'the camera csv; the default keeps the +6h targets in daylight for most of the year')
@@ -218,10 +222,6 @@ def main(args):
 
     with open(args.config, 'r', encoding='utf-8') as f:
         cfg = yaml.safe_load(f)
-    lead_min = int(cfg['data']['lead_times'][0])
-    assert cfg['data']['lead_times'][0] == cfg['data']['lead_times'][1], \
-        'rollouts need a single training lead time (data.lead_times [L, L])'
-    assert args.steps * lead_min < 24 * 60, 'It_prev (24h before each target) must stay before the rollout start'
 
     checkpoint = torch.load(ckpt_path, map_location='cpu', weights_only=False)
     train_args = checkpoint['args']
@@ -229,6 +229,18 @@ def main(args):
     train_args.sampling_method = args.sampling_method
     train_args.num_sampling_steps = args.num_sampling_steps
     model = Denoiser(train_args).to(device).eval()
+    # rollout step: a model without the lead input only knows its single training lead, which the config gives when
+    # it lists one lead; otherwise (e.g. an older checkpoint with a newer, multi-lead config) pass it with --step_min
+    train_leads = cfg['data']['lead_times']
+    if args.step_min:
+        lead_min = int(args.step_min)
+    else:
+        assert model.use_lead or train_leads[0] == train_leads[1], \
+            'data.lead_times lists several leads but the model has no lead input: give its training lead with --step_min'
+        lead_min = int(train_leads[1])
+    if model.use_lead and not train_leads[0] <= lead_min <= train_leads[1]:
+        print('WARNING: step {} min outside the training leads {}-{} min'.format(lead_min, *train_leads))
+    assert args.steps * lead_min < 24 * 60, 'It_prev (24h before each target) must stay before the rollout start'
     img_h, img_w = model.img_size
     cylindrical = model.net.cylindrical
     assert cylindrical or img_w == img_h, 'panorama (non-cylindrical) models are not supported'
@@ -256,6 +268,8 @@ def main(args):
     print('Output:', output_dir)
 
     weather = open_weather(cfg)
+    use_dem = getattr(train_args, 'use_dem', False)
+    dem = open_dem(cfg, required=True) if use_dem else None
 
     # rollouts of every camera: list of per-step samples
     data = []  # (camera, [sample step 1, ..., step K])
@@ -265,8 +279,8 @@ def main(args):
                                         shared_weather_ds=weather, weather_scaler_file=cfg['data']['weather_scaler_file'],
                                         weather_variables=weather_variables_from_cfg(cfg),
                                         viewshed_radius=cfg['data']['viewshed_radius'], img_transform=transform,
-                                        lead_times=cfg['data']['lead_times'], date_ranges=cfg['data'].get('date_ranges'), minutes=cfg['data'].get('minutes'),
-                                        native_size=native_size, reference=reference)
+                                        lead_times=[lead_min, lead_min], date_ranges=cfg['data'].get('date_ranges'), minutes=cfg['data'].get('minutes'),
+                                        native_size=native_size, reference=reference, dem=dem)
         except (FileNotFoundError, IndexError) as e:
             print('  skipping {}: {}'.format(camera, e))
             continue
@@ -323,7 +337,8 @@ def main(args):
                             x_init = {'I0': cond_I0, 'I0_real': rep(I0_real[None].to(device)),
                                       'It_prev': rest[0], 'Iref': rest[-2] if model.use_reference else None}[args.init]
                         with torch.amp.autocast('cuda', dtype=torch.bfloat16):
-                            x = model.generate(cond_I0, rest[0], *rest[1:], x_init=x_init, t_start=args.t_start)
+                            x = model.generate(cond_I0, rest[0], *rest[1:], x_init=x_init, t_start=args.t_start,
+                                               lead=rep(smp['lead'][None].to(device)))
                         x = x.float().clamp(-1, 1)
                         if not args.no_quantize:
                             x = torch.round((x + 1) * 127.5) / 127.5 - 1  # as if saved as an 8-bit image

@@ -89,6 +89,9 @@ def get_args_parser():
                         help='Probability of blacking out I0 and It_prev together during training')
     parser.add_argument('--weather_drop_prob', default=0.1, type=float,
                         help='Probability of replacing the weather by the learned null weather during training (weather CFG)')
+    parser.add_argument('--lead_input', action='store_true', dest='use_lead',
+                        help='Lead time (It - I0, hours) as a model input, added to the adaLN conditioning (zero-initialised): '
+                             'for training on several lead times (data.lead_times) and rollouts with any step')
     parser.add_argument('--ref_drop_prob', default=0.2, type=float,
                         help='Reference models (data.reference in the config): probability of replacing the clear-sky '
                              'reference by the missing reference (black, age -1) during training')
@@ -169,8 +172,9 @@ def init_weights(model, path, key='model_ema1'):
     """
     Copies the weights of another checkpoint whose names and shapes match (e.g. the transformer blocks of a 32 px
     patch model into a 16 px patch model); the others keep their fresh initialisation. Prints what was skipped.
-    The input patch embedding of a model with more conditioning channels (e.g. the reference frame) is copied for
-    the old channels and zeroed for the new ones, so the model starts out ignoring them and behaves like the source.
+    The input patch embedding of a model with more conditioning channels (e.g. the reference frame), and the weather
+    embedding of a model with more weather channels (e.g. the DEM), are copied for the old channels and zeroed for the
+    new ones, so the model starts out ignoring them and behaves like the source.
     """
     if os.path.isdir(path):
         path = os.path.join(path, 'checkpoint-last.pth')
@@ -178,8 +182,11 @@ def init_weights(model, path, key='model_ema1'):
     target = model.state_dict()
     copied = {k: v for k, v in source.items() if k in target and target[k].shape == v.shape}
     extended = []
-    k = 'net.x_embedder.proj1.weight'  # (pca_dim, in_channels + cond_channels, p, p), new channels appended
-    if k in source and k in target and k not in copied:
+    # (pca_dim, channels, p, p) input projections whose new channels are appended: the conditioning frames
+    # (in_channels + cond_channels) and the weather channels per time step (e.g. the DEM after the weather fields)
+    for k in ('net.x_embedder.proj1.weight', 'net.w_embedder.proj1.weight'):
+        if k not in source or k not in target or k in copied:
+            continue
         s, t = source[k], target[k]
         if s.shape[0] == t.shape[0] and s.shape[2:] == t.shape[2:] and s.shape[1] < t.shape[1]:
             w = torch.zeros_like(t)
@@ -253,12 +260,20 @@ def main(args):
         print("Reference frame conditioning: {} extra channels, dropped with probability {}".format(
             Denoiser.REF_CHANNELS, args.ref_drop_prob))
     args.weather_channels = w0.shape[0]  # per time step, the embedder is shared across (wt, w0, wt_prev)
+    # DEM (data.dem in the config): the last weather channel of every time step; recorded so that evaluation
+    # scripts load it for this checkpoint
+    args.use_dem = bool(getattr(dataset_train, "use_dem", False))
+    lead_times = config["data"]["lead_times"]
+    if lead_times[0] != lead_times[1] and not args.use_lead:
+        print("WARNING: several lead times ({}-{} min) without --lead_input: the model cannot tell them apart".format(
+            *lead_times))
+    print("Lead time input: {}".format("yes (zero-initialised)" if args.use_lead else "no"))
     args.weather_times = 3
     assert w0.shape[1] == w0.shape[2], "weather crops must be square, got {}".format(tuple(w0.shape[1:]))
     args.weather_size = w0.shape[1]
-    print("Conditioning: {} frame channels, {} x {} weather channels on a {}x{} grid ({} tokens)".format(
-        args.cond_channels, args.weather_times, args.weather_channels, args.weather_size, args.weather_size,
-        args.weather_times * (args.weather_size // args.weather_patch_size) ** 2))
+    print("Conditioning: {} frame channels, {} x {} weather channels{} on a {}x{} grid ({} tokens)".format(
+        args.cond_channels, args.weather_times, args.weather_channels, " (incl. DEM)" if args.use_dem else "",
+        args.weather_size, args.weather_size, args.weather_times * (args.weather_size // args.weather_patch_size) ** 2))
 
     # record of the cameras that loaded
     if global_rank == 0 and args.output_dir:

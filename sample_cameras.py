@@ -37,7 +37,7 @@ from PIL import Image, ImageDraw
 
 from denoiser import Denoiser
 from photocast_dataloader import (Photocast2DDatasetZarr, get_photocast_transforms, camera_csv_path, reference_from_cfg,
-                                  open_weather, weather_variables_from_cfg)
+                                  open_weather, open_dem, weather_variables_from_cfg)
 
 
 def get_args_parser():
@@ -270,6 +270,7 @@ def main(args):
     print('Output:', output_dir)
 
     shared_weather = open_weather(cfg)
+    dem = open_dem(cfg, required=True) if getattr(train_args, 'use_dem', False) else None
     weight_keys = {'1': 'model_ema1', '2': 'model_ema2', 'none': 'model'}
     settings = [(e, c) for e in args.ema for c in args.cfg]
     if any(c != 1.0 for c in args.cfg) and getattr(train_args, 'weather_drop_prob', 0.0) == 0:
@@ -297,9 +298,10 @@ def main(args):
                                                  viewshed_radius=cfg['data']['viewshed_radius'],
                                                  img_transform=transform,
                                                  lead_times=cfg['data']['lead_times'],
+                                                 lead_time_interval=cfg['data'].get('lead_time_interval', 10),
                                                  date_ranges=cfg['data'].get('date_ranges'), minutes=cfg['data'].get('minutes'),
                                                  native_size=native_size,
-                                                 reference=reference)
+                                                 reference=reference, dem=dem)
             except (FileNotFoundError, IndexError) as e:
                 print('  skipping {}: {}'.format(camera, e))
                 continue
@@ -331,12 +333,14 @@ def main(args):
                 print('{} ema {} cfg {} camera {} ({}x{})'.format(mode, ema, cfg_scale, camera, I0.shape[-2], I0.shape[-1]))
                 # every sample repeated num_seeds times; same seed -> same noise for every setting
                 cond = [x.repeat_interleave(args.num_seeds, dim=0) for x in (I0, It_prev, w0, wt, wt_prev, angle_mask, view_mask) + ref]
+                lead = torch.stack([s['lead'] for s in samples]).to(device).repeat_interleave(args.num_seeds, dim=0)
                 torch.manual_seed(args.seed)
                 with torch.amp.autocast('cuda', dtype=torch.bfloat16):
                     if mode == 'crop' or panorama_model or cylindrical:
-                        x = model.generate(*cond)
+                        x = model.generate(*cond, lead=lead)
                     else:
                         assert not model.use_reference, 'tiled sampling does not support reference models'
+                        assert not model.use_lead, 'tiled sampling does not support lead-input models'
                         x = generate_tiled(model, *cond, tile=tile, stride=args.tile_stride, tile_batch=args.tile_batch)
                 # the model gets no training signal outside the field of view: show it black like the real frames
                 x = torch.where(cond[6] > 0, x.float(), -1.0)
