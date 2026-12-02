@@ -13,6 +13,11 @@
 # - --noise_scale 2.0: higher resolutions need more noise to hide the coarse content at a given t (JiT uses 2.0 at 512)
 # - --resume: restarts this run from its own last checkpoint if the job is interrupted
 
+# Host memory (dataloader workers): glibc keeps one malloc arena per thread and never returns the memory fragmented by
+# decoding images of many sizes, so the workers grew from 103 to 158 GB over the first epoch and the job was OOM-killed
+# when the next epoch refilled the prefetch queues. Two arenas per process usually stop that growth (check host_mem_gb).
+export MALLOC_ARENA_MAX=2
+
 torchrun --nproc_per_node=1 --nnodes=1 --node_rank=0 \
 main_jit.py \
 --model JiT-B/32 --fused_attn \
@@ -23,7 +28,7 @@ main_jit.py \
 --noise_scale 2.0 \
 --batch_size 32 --blr 1.5e-4 \
 --epochs 100 --warmup_epochs 1 --steps_per_epoch 5000 --save_last_freq 1 \
---num_workers 18 --prefetch_factor 2 \
+--num_workers 40 --prefetch_factor 1 \
 --weather_patch_size 4 --cond_drop_prob 0.05 --cond_drop_both_prob 0.05 --weather_drop_prob 0.1 \
 --ref_drop_prob 0.2 \
 --output_dir ./results/jit_kenda_b32_x512 --resume ./results/jit_kenda_b32_x512 \
