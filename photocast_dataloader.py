@@ -50,29 +50,55 @@ def get_local_coordinates(coords, src_crs="4326", dst_crs="21781"):
 
     return np.array(xy_coords).T
 
+def solar_elevation(times_utc, lat, lon):
+    """Approximate solar elevation in degrees (NOAA formulation, accurate to well under a degree). The image times
+    are UTC (checked against the clear-score indexes)."""
+    t = pd.DatetimeIndex(times_utc)
+    doy = t.dayofyear.values
+    hour = t.hour.values + t.minute.values / 60
+    g = 2 * np.pi / 365 * (doy - 1 + (hour - 12) / 24)
+    eqtime = 229.18 * (0.000075 + 0.001868 * np.cos(g) - 0.032077 * np.sin(g)
+                       - 0.014615 * np.cos(2 * g) - 0.040849 * np.sin(2 * g))
+    decl = (0.006918 - 0.399912 * np.cos(g) + 0.070257 * np.sin(g) - 0.006758 * np.cos(2 * g)
+            + 0.000907 * np.sin(2 * g) - 0.002697 * np.cos(3 * g) + 0.00148 * np.sin(3 * g))
+    ha = np.radians((hour * 60 + eqtime + 4 * lon) / 4 - 180)
+    phi = np.radians(lat)
+    cos_zen = np.sin(phi) * np.sin(decl) + np.cos(phi) * np.cos(decl) * np.cos(ha)
+    return 90 - np.degrees(np.arccos(np.clip(cos_zen, -1, 1)))
+
+
 def generate_training_three_tuples(dataset, lead_times=[0, 360], lead_time_interval=10, weighted=False, reference_times=[(-1, "D")],
-                                   lead_weights=None):
+                                   lead_weights=None, prev_offset=1440, min_sun_elev=None):
     """
     Generate 3-tuples comprising:
-    - a conditioning image It_prev 24h (24 * 6 * 10 minutes) before the target time
+    - a conditioning image It_prev prev_offset minutes before the target time (24h by default: same time of day,
+      for the light and shadows; 48h for +24h models, whose I0 is already 24h before the target)
     - a conditioning image I0 lead_time before the target time
     - the image at the target time
     for every lead time from lead_times[0] to lead_times[1] (minutes) in steps of lead_time_interval.
     lead_weights: {lead in minutes: integer repeat}, e.g. {120: 2} lists every +2h triple twice so that uniform
     sampling draws it twice as often (leads not listed: 1)
+    min_sun_elev: None keeps every triple; else only triples whose three frames have a solar elevation of at least
+    min_sun_elev degrees at the camera (daylight frames: the indexes keep about 05-19 UTC all year, dark in winter)
     """
+    assert prev_offset >= lead_times[1], f"It_prev ({prev_offset} min before the target) must not be after I0 (lead {lead_times[1]} min)"
 
     triples = []
     for lead in range(lead_times[0], lead_times[1] + lead_time_interval, lead_time_interval):
-        intersection = dataset.data.index.intersection(dataset.data.index - pd.Timedelta(1440-lead, "min")).intersection(dataset.data.index - pd.Timedelta(1440, "min"))
-        end = dataset.data.loc[dataset.data.loc[intersection].index + pd.Timedelta(1440, 'min')]["rowid"]
-        start = dataset.data.loc[dataset.data.loc[intersection].index + pd.Timedelta(1440-lead, 'min')]["rowid"]
+        intersection = dataset.data.index.intersection(dataset.data.index - pd.Timedelta(prev_offset-lead, "min")).intersection(dataset.data.index - pd.Timedelta(prev_offset, "min"))
+        end = dataset.data.loc[dataset.data.loc[intersection].index + pd.Timedelta(prev_offset, 'min')]["rowid"]
+        start = dataset.data.loc[dataset.data.loc[intersection].index + pd.Timedelta(prev_offset-lead, 'min')]["rowid"]
         prev = dataset.data.loc[intersection]["rowid"]
         lead_triples = np.concatenate([prev.values[..., np.newaxis], start.values[..., np.newaxis], end.values[..., np.newaxis]], axis=1)
         repeat = int((lead_weights or {}).get(lead, 1))
         triples.extend([lead_triples] * repeat)
     
     idx_tuple = np.concatenate(triples)
+    if min_sun_elev is not None:
+        elev = solar_elevation(dataset.data.index, dataset.data["latitude"].iloc[0], dataset.data["longitude"].iloc[0])
+        idx_tuple = idx_tuple[(elev[idx_tuple] >= min_sun_elev).all(axis=1)]
+        if not len(idx_tuple):
+            raise IndexError(f"no triple with all frames at a solar elevation >= {min_sun_elev} deg")
 
     dst = np.zeros((len(dataset.data)))
     sort_idx = np.lexsort([idx_tuple[:, 2], idx_tuple[:, 1], idx_tuple[:, 0]])
@@ -322,7 +348,8 @@ class Photocast2DDataset(Dataset):
 class Photocast2DDatasetZarr(Dataset):
     """
     Photocast dataset wrapper (panorama images and 2D weather fields read from a shared zarr store).
-    Each sample is an (It_prev, I0, It) triple with It_prev 24h before It and I0 lead_time before It.
+    Each sample is an (It_prev, I0, It) triple with It_prev prev_offset (24h by default) before It and I0 lead_time
+    before It.
     Adapted from photocast.dataloader.dataset.Photocast2DDatasetZarr without the holistic images.
     """
 
@@ -345,7 +372,9 @@ class Photocast2DDatasetZarr(Dataset):
                  dem=None,
                  lead_time_interval=10,
                  lead_weights=None,
-                 stale_i0=None):
+                 stale_i0=None,
+                 prev_offset=1440,
+                 min_sun_elev=None):
         """
         Args:
             csv_file: Contains information on the timesteps available for training
@@ -384,6 +413,10 @@ class Photocast2DDatasetZarr(Dataset):
                 the lead time and every other input stay those of the true I0 time. The model then sees an I0 that
                 lags the weather, as its own forecasts do in a rollout, and learns to draw the weather change that has
                 not reached the image yet instead of persisting I0. Samples hold "i0_stale_h" (0 = real I0).
+            prev_offset: minutes between It_prev and the target (1440: the same time of day the day before; 2880 for
+                +24h models, whose I0 is the frame 24h before the target: It_prev is then the day before I0)
+            min_sun_elev: None, or the minimum solar elevation in degrees of the three frames of a triple (daylight
+                samples only)
         Samples also hold "lead": the lead time It - I0 in hours (a float32 scalar tensor).
         """
         self.data = pd.read_csv(csv_file, index_col=0)
@@ -435,7 +468,9 @@ class Photocast2DDatasetZarr(Dataset):
 
         # Generate index
         self.pairs, self.dst = generate_training_three_tuples(self, lead_times=lead_times, reference_times=reference_times,
-                                                              lead_time_interval=lead_time_interval, lead_weights=lead_weights)
+                                                              lead_time_interval=lead_time_interval, lead_weights=lead_weights,
+                                                              prev_offset=prev_offset, min_sun_elev=min_sun_elev)
+        self.prev_offset = prev_offset
         self.stale_i0 = stale_i0
 
         # Native field of view: one width per camera, so that every frame of the camera has the same size
@@ -586,7 +621,7 @@ class Photocast2DDatasetZarr(Dataset):
         # torch RNG: seeded per data loader worker (numpy is not)
         I0_img_idx, stale_h = self.stale_frame(I0_idx)
 
-        # Load images: prev image (24h before target), current image, target image
+        # Load images: prev image (prev_offset before the target, 24h by default), current image, target image
         It_prev = F.to_image(Img.open(os.path.join(self.image_root_dir, self.paths[It_prev_idx].decode())))
         I0 = F.to_image(Img.open(os.path.join(self.image_root_dir, self.paths[I0_img_idx].decode())))
         It = F.to_image(Img.open(os.path.join(self.image_root_dir, self.paths[It_idx].decode())))
@@ -743,6 +778,12 @@ def stale_i0_from_cfg(cfg):
     return stale
 
 
+def triple_kwargs_from_cfg(cfg):
+    """Dataset arguments of the sample triples from the config: data.prev_offset (minutes between It_prev and the
+    target, 1440 when absent) and data.min_sun_elev (daylight filter in degrees, None when absent)"""
+    return dict(prev_offset=int(cfg["data"].get("prev_offset", 1440)), min_sun_elev=cfg["data"].get("min_sun_elev"))
+
+
 def dem_from_cfg(cfg):
     """DEM settings (data.dem in the config), None when absent or not enabled"""
     dem = cfg["data"].get("dem")
@@ -835,7 +876,8 @@ def get_photocast_dataloader(cfg):
                                        dem=dem,
                                        lead_time_interval=cfg["data"].get("lead_time_interval", 10),
                                        lead_weights=cfg["data"].get("lead_weights"),
-                                       stale_i0=stale_i0_from_cfg(cfg))
+                                       stale_i0=stale_i0_from_cfg(cfg),
+                                       **triple_kwargs_from_cfg(cfg))
             )
             cameras.append(camera)
         except IndexError as e:
@@ -852,6 +894,9 @@ def get_photocast_dataloader(cfg):
     leads = np.concatenate([(d.times[d.pairs[:, 2]] - d.times[d.pairs[:, 1]]) / np.timedelta64(1, "m") for d in datasets])
     values, counts = np.unique(leads, return_counts=True)
     print("Lead times: " + ", ".join(f"+{v / 60:g}h {100 * c / max(len(leads), 1):.0f}%" for v, c in zip(values, counts)))
+    triple = triple_kwargs_from_cfg(cfg)
+    print(f"It_prev {triple['prev_offset'] / 60:g}h before the target"
+          + (f", daylight frames only (sun >= {triple['min_sun_elev']} deg)" if triple["min_sun_elev"] is not None else ""))
     stale = stale_i0_from_cfg(cfg)
     if stale is not None:
         print(f"Stale I0: with probability {stale['prob']}, I0 replaced by the frame 1-{stale.get('max_hours', 2)}h earlier")

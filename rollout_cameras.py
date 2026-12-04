@@ -5,8 +5,9 @@ step's forecast as I0. Models with the lead input (--lead_input) are told the st
 
 Step k (k = 1..K) is built like a training sample whose I0 time is t0 + (k-1)L and target time t0 + kL:
   - I0: the real frame at t0 for step 1, the (8-bit quantized) forecast of step k-1 afterwards
-  - It_prev: the real frame 24h before the step's target (still in the past at t0 for K*L < 24h)
-  - weather: w0 at the step's I0 time, wt at its target time, wt_prev 24h before its target (INCA analyses, as in
+  - It_prev: the real frame data.prev_offset (24h by default) before the step's target (in the past at t0 for
+    K*L < prev_offset)
+  - weather: w0 at the step's I0 time, wt at its target time, wt_prev at the It_prev time (INCA analyses, as in
     training: the rollout assumes a perfect weather forecast)
   - reference (reference models): the clear-sky frame is selected once, strictly before t0 (the latest real
     observation), within tod_window_min of each step's target time of day; its age is counted from the step's I0
@@ -42,7 +43,7 @@ from PIL import Image
 from denoiser import Denoiser
 from photocast_dataloader import (Photocast2DDatasetZarr, get_photocast_transforms, camera_csv_path,
                                   reference_from_cfg, select_references, reference_age_value,
-                                  open_weather, open_dem, weather_variables_from_cfg)
+                                  open_weather, open_dem, weather_variables_from_cfg, triple_kwargs_from_cfg)
 from sample_cameras import resolve_checkpoint, to_unit, load_sample, annotated_grid, save_image
 
 
@@ -160,14 +161,16 @@ def load_reference_index(reference, camera):
     return pd.read_csv(path, usecols=['time', 'path', 'valid', 'sun_elev', 'clear_score'])
 
 
-def load_chain(ds, chain, seed, ref_index, reference, lead_min, use_reference, fallback='none'):
+def load_chain(ds, chain, seed, ref_index, reference, lead_min, use_reference, fallback='none', cutoff=None):
     """
     Samples of every step of a rollout. With a reference, the clear frame is selected strictly before the rollout
     start t0 (not before each step's I0 time, as in training) by patching the dataset's per-sample selection.
+    cutoff: the time of the latest real observation (datetime64), default the chain's first I0 time. Chained rollouts
+    (rollout_chain.py) pass the day-1 start for the day-2 steps, so that no frame after it is used as a reference.
     """
     if not use_reference:
         return [load_sample(ds, idx, seed) for idx in chain]
-    t0 = ds.times[ds.pairs[chain[0], 1]]
+    t0 = ds.times[ds.pairs[chain[0], 1]] if cutoff is None else np.datetime64(cutoff, 'ns')
     targets = ds.times[ds.pairs[chain, 2]]
     saved = [(int(ds.ref_idx[i]), float(ds.ref_age[i])) for i in chain]
     try:
@@ -182,8 +185,9 @@ def load_chain(ds, chain, seed, ref_index, reference, lead_min, use_reference, f
         fb_paths, fb_times = [], []
         for k, i in enumerate(chain):
             ds.ref_idx[i] = best[k]
-            # age counted from the step's I0 time, t0 + (k-1)L, as the model saw it in training
-            ds.ref_age[i] = reference_age_value(age[k] + k * lead_min / 1440.0) if best[k] >= 0 else -1.0
+            # age counted from the step's I0 time (t0 + (k-1)L in a plain rollout), as the model saw it in training
+            i0_days = (ds.times[ds.pairs[i, 1]] - t0) / np.timedelta64(1, 'D')
+            ds.ref_age[i] = reference_age_value(age[k] + i0_days) if best[k] >= 0 else -1.0
             if best[k] < 0 and fallback == 'prev24h':
                 # the real frame 24h before the step's target (It_prev), strictly before t0 for K*L < 24h
                 prev = ds.pairs[i, 0]
@@ -240,7 +244,9 @@ def main(args):
         lead_min = int(train_leads[1])
     if model.use_lead and not train_leads[0] <= lead_min <= train_leads[1]:
         print('WARNING: step {} min outside the training leads {}-{} min'.format(lead_min, *train_leads))
-    assert args.steps * lead_min < 24 * 60, 'It_prev (24h before each target) must stay before the rollout start'
+    prev_offset = triple_kwargs_from_cfg(cfg)['prev_offset']
+    assert args.steps * lead_min < prev_offset, \
+        'It_prev ({} min before each target) must stay before the rollout start'.format(prev_offset)
     img_h, img_w = model.img_size
     cylindrical = model.net.cylindrical
     assert cylindrical or img_w == img_h, 'panorama (non-cylindrical) models are not supported'
@@ -280,7 +286,7 @@ def main(args):
                                         weather_variables=weather_variables_from_cfg(cfg),
                                         viewshed_radius=cfg['data']['viewshed_radius'], img_transform=transform,
                                         lead_times=[lead_min, lead_min], date_ranges=cfg['data'].get('date_ranges'), minutes=cfg['data'].get('minutes'),
-                                        native_size=native_size, reference=reference, dem=dem)
+                                        native_size=native_size, reference=reference, dem=dem, **triple_kwargs_from_cfg(cfg))
         except (FileNotFoundError, IndexError) as e:
             print('  skipping {}: {}'.format(camera, e))
             continue

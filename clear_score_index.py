@@ -37,27 +37,11 @@ import pandas as pd
 import yaml
 from PIL import Image, ImageFilter
 
-from photocast_dataloader import camera_csv_path
+from photocast_dataloader import camera_csv_path, solar_elevation
 
 THUMB = (512, 64)       # (width, height) of the analysis thumbnail
 GRID = (8, 32)          # tile grid (rows, columns)
 TOP = int(0.35 * THUMB[1])
-
-
-def solar_elevation(times_utc, lat, lon):
-    """Approximate solar elevation in degrees (NOAA formulation, accurate to well under a degree)."""
-    t = pd.DatetimeIndex(times_utc)
-    doy = t.dayofyear.values
-    hour = t.hour.values + t.minute.values / 60
-    g = 2 * np.pi / 365 * (doy - 1 + (hour - 12) / 24)
-    eqtime = 229.18 * (0.000075 + 0.001868 * np.cos(g) - 0.032077 * np.sin(g)
-                       - 0.014615 * np.cos(2 * g) - 0.040849 * np.sin(2 * g))
-    decl = (0.006918 - 0.399912 * np.cos(g) + 0.070257 * np.sin(g) - 0.006758 * np.cos(2 * g)
-            + 0.000907 * np.sin(2 * g) - 0.002697 * np.cos(3 * g) + 0.00148 * np.sin(3 * g))
-    ha = np.radians((hour * 60 + eqtime + 4 * lon) / 4 - 180)
-    phi = np.radians(lat)
-    cos_zen = np.sin(phi) * np.sin(decl) + np.cos(phi) * np.cos(decl) * np.cos(ha)
-    return 90 - np.degrees(np.arccos(np.clip(cos_zen, -1, 1)))
 
 
 def seasonal_reference(times, detail, day, window_days=30, q=95, min_frames=50, fallback=np.nan):

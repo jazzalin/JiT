@@ -37,7 +37,7 @@ from PIL import Image, ImageDraw
 
 from denoiser import Denoiser
 from photocast_dataloader import (Photocast2DDatasetZarr, get_photocast_transforms, camera_csv_path, reference_from_cfg,
-                                  open_weather, open_dem, weather_variables_from_cfg)
+                                  open_weather, open_dem, weather_variables_from_cfg, triple_kwargs_from_cfg)
 
 
 def get_args_parser():
@@ -301,7 +301,7 @@ def main(args):
                                                  lead_time_interval=cfg['data'].get('lead_time_interval', 10),
                                                  date_ranges=cfg['data'].get('date_ranges'), minutes=cfg['data'].get('minutes'),
                                                  native_size=native_size,
-                                                 reference=reference, dem=dem)
+                                                 reference=reference, dem=dem, **triple_kwargs_from_cfg(cfg))
             except (FileNotFoundError, IndexError) as e:
                 print('  skipping {}: {}'.format(camera, e))
                 continue
