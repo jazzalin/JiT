@@ -5,7 +5,7 @@ rolls out day 2 from the generated frame.
 From a real frame at t0 (day 1, e.g. 08:00 UTC):
   1. day 1: the hourly ("day") model rolls out t0 + L, ..., t0 + K L, as rollout_cameras.py (I0 = the previous step's
      forecast, It_prev = the real frame 24h before each target, which is before t0).
-  2. jump: the +24h model (config_kenda_24h.yml) forecasts t0 + 24h from the real frame at t0 (It_prev = the real frame
+  2. jump: the next-day model (config_kenda_24h.yml, or config_kenda_20_28h.yml at its +24h lead) forecasts t0 + 24h from the real frame at t0 (It_prev = the real frame
      at t0 - 24h).
   3. day 2: the day model rolls out t0 + 24h + L, ..., t0 + 24h + K L with I0 = the jump forecast for the first step.
      The real frames 24h before the day-2 targets are day-1 frames after t0, unknown at t0: It_prev is the day-1
@@ -53,7 +53,7 @@ def get_args_parser():
     parser.add_argument('--day_checkpoint', required=True, help='Hourly model: checkpoint file or run folder')
     parser.add_argument('--day_config', default='config.yml', help='Data config of the hourly model')
     parser.add_argument('--jump_checkpoint', required=True, help='+24h model: checkpoint file or run folder')
-    parser.add_argument('--jump_config', default='config_kenda_24h.yml', help='Data config of the +24h model')
+    parser.add_argument('--jump_config', default='config_kenda_24h.yml', help="Data config of the next-day model (config_kenda_24h.yml, config_kenda_20_28h.yml: jump at +24h)")
     parser.add_argument('--output_dir', required=True)
     parser.add_argument('--cameras', nargs='+', required=True, help='Camera hashes')
     parser.add_argument('--start_times', nargs='*', default=None,
@@ -137,8 +137,10 @@ def main(args):
 
     L = int(args.step_min or day_cfg['data']['lead_times'][1])
     K = args.day_steps
-    J = int(jump_cfg['data']['lead_times'][1])
-    assert jump_cfg['data']['lead_times'][0] == J == 1440, 'the jump config must have the single lead 1440 min'
+    J = 1440  # the jump: t0 to the same time the next day
+    j_lo, j_hi = (int(v) for v in jump_cfg['data']['lead_times'])
+    assert j_lo <= J <= j_hi, 'the jump config must include the lead 1440 min (lead_times {}-{})'.format(j_lo, j_hi)
+    assert jump_model.use_lead or j_lo == j_hi, 'a jump model trained on several leads needs the lead input'
     assert K * L < triple_kwargs_from_cfg(day_cfg)['prev_offset'], 'day-1 It_prev must stay before t0'
     assert day_model.use_lead or day_cfg['data']['lead_times'][0] == day_cfg['data']['lead_times'][1] == L, \
         'the day model has no lead input: --step_min must be its training lead'
