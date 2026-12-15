@@ -43,7 +43,7 @@ from PIL import Image
 from denoiser import Denoiser
 from photocast_dataloader import (Photocast2DDatasetZarr, get_photocast_transforms, camera_csv_path,
                                   reference_from_cfg, select_references, reference_age_value,
-                                  open_weather, open_dem, weather_variables_from_cfg, triple_kwargs_from_cfg)
+                                  open_weather, open_dem, open_accum, weather_variables_from_cfg, triple_kwargs_from_cfg)
 from sample_cameras import resolve_checkpoint, to_unit, load_sample, annotated_grid, save_image
 
 
@@ -72,6 +72,9 @@ def get_args_parser():
                              'every camera uses the ones it has')
     parser.add_argument('--ema', nargs='+', default=['1'], choices=['1', '2', 'none'])
     parser.add_argument('--cfg', nargs='+', default=[1.0], type=float, help='Weather CFG scales')
+    parser.add_argument('--cond_noise', default=None, type=float,
+                        help='I0 noise level (models trained with --cond_noise_max; default: the training '
+                             '--cond_noise_sample, 0 = clean I0)')
     parser.add_argument('--seed', default=0, type=int)
     parser.add_argument('--no_reference', action='store_true',
                         help='Reference models: roll out without the clear-sky reference (black, age -1)')
@@ -233,6 +236,11 @@ def main(args):
     train_args.sampling_method = args.sampling_method
     train_args.num_sampling_steps = args.num_sampling_steps
     model = Denoiser(train_args).to(device).eval()
+    if args.cond_noise is not None:
+        assert args.cond_noise == 0 or model.cond_noise_max > 0, 'I0 noise for a model trained without it (--cond_noise_max)'
+        model.cond_noise_sample = args.cond_noise
+    if model.cond_noise_max > 0:
+        print('I0 noise level {} (trained with U(0, {}))'.format(model.cond_noise_sample, model.cond_noise_max))
     # rollout step: a model without the lead input only knows its single training lead, which the config gives when
     # it lists one lead; otherwise (e.g. an older checkpoint with a newer, multi-lead config) pass it with --step_min
     train_leads = cfg['data']['lead_times']
@@ -276,6 +284,7 @@ def main(args):
     weather = open_weather(cfg)
     use_dem = getattr(train_args, 'use_dem', False)
     dem = open_dem(cfg, required=True) if use_dem else None
+    accum = open_accum(cfg, required=True, recorded=train_args.accum) if getattr(train_args, 'accum', None) else None
 
     # rollouts of every camera: list of per-step samples
     data = []  # (camera, [sample step 1, ..., step K])
@@ -286,7 +295,8 @@ def main(args):
                                         weather_variables=weather_variables_from_cfg(cfg),
                                         viewshed_radius=cfg['data']['viewshed_radius'], img_transform=transform,
                                         lead_times=[lead_min, lead_min], date_ranges=cfg['data'].get('date_ranges'), minutes=cfg['data'].get('minutes'),
-                                        native_size=native_size, reference=reference, dem=dem, **triple_kwargs_from_cfg(cfg))
+                                        native_size=native_size, reference=reference, dem=dem, accum=accum,
+                                        **triple_kwargs_from_cfg(cfg))
         except (FileNotFoundError, IndexError) as e:
             print('  skipping {}: {}'.format(camera, e))
             continue
@@ -411,7 +421,7 @@ def main(args):
             with open(os.path.join(setting_dir, 'metrics.json'), 'w') as f:
                 json.dump(metrics, f, indent=1)
             with open(os.path.join(setting_dir, 'summary.json'), 'w') as f:
-                json.dump(dict(checkpoint=ckpt_path, ema=ema, cfg=cfg_scale, reference=use_reference,
+                json.dump(dict(checkpoint=ckpt_path, ema=ema, cfg=cfg_scale, cond_noise=model.cond_noise_sample, reference=use_reference,
                                quantized=not args.no_quantize, init=args.init, t_start=args.t_start,
                                steps=summary), f, indent=1)
 

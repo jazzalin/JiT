@@ -389,6 +389,21 @@ data:
   dem:
     enabled: true
     path: ./data/weather/kenda/dem.zarr
+  # accumulation channels (accumulation.py, Magnusson et al. 2014): snowfall, rainfall and potential melt since
+  # the previous frame of the sample (wt over (I0, It], w0 over (It_prev, I0], wt_prev over the 24h before It_prev),
+  # each log1p(mm) standardised with `stats`, then the window's coverage: len(variables) + 1 more weather channels per
+  # time step, after the DEM. TOT_PREC_1H alone covers only the last hour of a step (1 of 24 for a +24h jump).
+  # Running totals from scripts/accum_to_zarr.py, stats of this config's windows from scripts/accum_stats.py.
+  # Enabling it changes the weather input: train a new run (--init from a checkpoint without it zero-initialises the
+  # new channels); checkpoints record their variables and stats, and evaluation loads them only for those trained with it.
+  # main_jit.py --accumulation enables it whatever `enabled` says (train_kenda_b16_accum.sh), so that this config
+  # still describes the runs without it.
+  accumulation:
+    enabled: false
+    path: ./data/weather/kenda/accum.zarr
+    stats: ./data/weather/kenda/accum_stats_day.npz
+    variables: [snowfall, rainfall, melt]
+    phase_temperature: wet_bulb
   weather_variables: 
   - T_2M
   - TD_2M

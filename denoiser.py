@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from model_jit import JiT_models
 
 
@@ -27,6 +28,8 @@ class Denoiser(nn.Module):
             grad_ckpt=getattr(args, 'grad_ckpt', False),
             # lead time input (It - I0 in hours), for models trained on several lead times (--lead_input)
             lead_input=getattr(args, 'use_lead', False),
+            # I0 noise level input, for models trained with I0 noise augmentation (--cond_noise_max > 0)
+            cond_noise_input=getattr(args, 'cond_noise_max', 0.0) > 0,
         )
         self.use_lead = getattr(args, 'use_lead', False)
         self.img_size = self.net.input_size  # (H, W)
@@ -44,6 +47,16 @@ class Denoiser(nn.Module):
         # clear-sky reference frame (Iref, ref_age) as 4 extra conditioning channels, dropped with ref_drop_prob
         self.use_reference = getattr(args, 'use_reference', False)
         self.ref_drop_prob = getattr(args, 'ref_drop_prob', 0.0)
+        # with fallback_ref_drop, dropping It_prev also drops the reference of the samples whose reference is their
+        # It_prev frame (data.reference.fallback prev24h, flagged by ref_age >= FALLBACK_REF_AGE: fallback_age 1.0),
+        # so that the frame-free samples see no real frame at all
+        self.fallback_ref_drop = getattr(args, 'fallback_ref_drop', False)
+        # I0 noise augmentation (conditioning augmentation): in training, I0 gets noise of a random level
+        # sigma ~ U(0, cond_noise_max) (see noise_I0) and the model gets sigma as an input, so that it learns not to
+        # trust I0 blindly (a forecast in rollouts) and to take the detail from the weather; sampling noises I0 with
+        # cond_noise_sample (0: clean I0)
+        self.cond_noise_max = getattr(args, 'cond_noise_max', 0.0)
+        self.cond_noise_sample = getattr(args, 'cond_noise_sample', 0.0)
 
         # ema
         self.ema_decay1 = args.ema_decay1
@@ -96,16 +109,35 @@ class Denoiser(nn.Module):
         ref_age = torch.where(dropped.view(-1, 1), torch.full_like(ref_age, -1.0), ref_age)
         return Iref, ref_age
 
+    FALLBACK_REF_AGE = 0.99  # ref_age of the It_prev fallback reference (data.reference.fallback_age 1.0)
+
     def drop_frames(self, I0, It_prev):
         """
         Blacks out (-1 in [-1, 1]) I0 and It_prev independently with probability cond_drop_prob each,
-        and both together with probability cond_drop_both_prob
+        and both together with probability cond_drop_both_prob. Returns them and the (N,) It_prev drop mask.
         """
         both = torch.rand(I0.shape[0], 1, 1, 1, device=I0.device) < self.cond_drop_both_prob
         def drop(frame):
             dropped = both | (torch.rand(frame.shape[0], 1, 1, 1, device=frame.device) < self.cond_drop_prob)
-            return torch.where(dropped, torch.full_like(frame, -1.0), frame)
-        return drop(I0), drop(It_prev)
+            return torch.where(dropped, torch.full_like(frame, -1.0), frame), dropped.view(-1)
+        (I0, _), (It_prev, prev_dropped) = drop(I0), drop(It_prev)
+        return I0, It_prev, prev_dropped
+
+    def noise_I0(self, I0, view_mask, sigma):
+        """
+        I0 + sigma * noise inside the field of view (view_mask > 0), sigma: (N,). The noise is half white, half smooth
+        at the patch scale (unit-variance noise on the patch grid, bilinearly upsampled and renormalised), mixed to unit
+        variance: white noise alone is averaged out by the patch embedding and would only hide the fine detail, the
+        smooth part also blurs the colours and brightness of whole patches (the cloud cover).
+        """
+        n, c, h, w = I0.shape
+        p = self.net.patch_size
+        coarse = torch.randn(n, c, max(1, h // p), max(1, w // p), device=I0.device, dtype=torch.float32)
+        coarse = F.interpolate(coarse, size=(h, w), mode='bilinear', align_corners=False)
+        coarse = coarse / coarse.flatten(1).std(dim=1).clamp_min(1e-6).view(-1, 1, 1, 1)
+        noise = (torch.randn(n, c, h, w, device=I0.device, dtype=torch.float32) + coarse) / 2 ** 0.5
+        noisy = I0 + sigma.view(-1, 1, 1, 1).to(I0.dtype) * noise.to(I0.dtype)
+        return torch.where(view_mask > 0, noisy, I0)
 
     def sample_t(self, n: int, device=None):
         z = torch.randn(n, device=device) * self.P_std + self.P_mean
@@ -114,11 +146,20 @@ class Denoiser(nn.Module):
     def forward(self, I0, It, It_prev, w0, wt, wt_prev, angle_mask, view_mask, Iref=None, ref_age=None, lead=None):
         x = It
         w_drop = None
+        cond_noise = None
         if self.training:
-            I0, It_prev = self.drop_frames(I0, It_prev)
+            if self.cond_noise_max > 0:
+                # noise first, so that dropped frames stay exactly black
+                cond_noise = torch.rand(I0.shape[0], device=I0.device) * self.cond_noise_max
+                I0 = self.noise_I0(I0, view_mask, cond_noise)
+            I0, It_prev, prev_dropped = self.drop_frames(I0, It_prev)
             w_drop = torch.rand(x.shape[0], device=x.device) < self.weather_drop_prob
             if self.use_reference and Iref is not None:
                 Iref, ref_age = self.drop_reference(Iref, ref_age)
+                if self.fallback_ref_drop:
+                    fallback = prev_dropped & (ref_age.view(-1) >= self.FALLBACK_REF_AGE)
+                    Iref = torch.where(fallback.view(-1, 1, 1, 1), torch.full_like(Iref, -1.0), Iref)
+                    ref_age = torch.where(fallback.view(-1, 1), torch.full_like(ref_age, -1.0), ref_age)
         cond, w = self.make_conditioning(I0, It_prev, w0, wt, wt_prev, angle_mask, view_mask, Iref, ref_age)
 
         t = self.sample_t(x.size(0), device=x.device).view(-1, *([1] * (x.ndim - 1)))
@@ -127,7 +168,7 @@ class Denoiser(nn.Module):
         z = t * x + (1 - t) * e
         v = (x - z) / (1 - t).clamp_min(self.t_eps)
 
-        x_pred = self.net(z, t.flatten(), cond, w, w_drop, angles=self.column_angles(cond), lead=lead)
+        x_pred = self.net(z, t.flatten(), cond, w, w_drop, angles=self.column_angles(cond), lead=lead, cond_noise=cond_noise)
         v_pred = (x_pred - z) / (1 - t).clamp_min(self.t_eps)
 
         # l2 loss over the valid field of view only: view_mask is normalized to [-1, 1] with the image
@@ -148,12 +189,19 @@ class Denoiser(nn.Module):
         z = t_start * x_init + (1 - t_start) * noise, i.e. x_init noised to time t_start, and integrates
         from t_start to 1. The number of steps is scaled by (1 - t_start) to keep the step size unchanged.
 
-        lead: (N,) lead time It - I0 in hours, for models with the lead input (use_lead)."""
+        lead: (N,) lead time It - I0 in hours, for models with the lead input (use_lead).
+        Models trained with I0 noise augmentation get I0 noised with cond_noise_sample (after drawing the initial
+        noise, so the latter does not depend on it)."""
         assert lead is not None or not self.use_lead, 'the model takes the lead time: pass lead (hours, one per sample)'
-        cond, w = self.make_conditioning(I0, It_prev, w0, wt, wt_prev, angle_mask, view_mask, Iref, ref_age)
         device = I0.device
         bsz = I0.size(0)
         z = self.noise_scale * torch.randn(bsz, 3, *I0.shape[-2:], device=device)
+        cond_noise = None
+        if self.net.cond_noise_embedder is not None:
+            cond_noise = torch.full((bsz,), float(self.cond_noise_sample), device=device)
+            if self.cond_noise_sample > 0:
+                I0 = self.noise_I0(I0, view_mask, cond_noise)
+        cond, w = self.make_conditioning(I0, It_prev, w0, wt, wt_prev, angle_mask, view_mask, Iref, ref_age)
         steps = self.steps
         if x_init is not None and t_start > 0:
             assert 0.0 < t_start < 1.0, 't_start must be in (0, 1)'
@@ -174,16 +222,16 @@ class Denoiser(nn.Module):
         for i in range(steps - 1):
             t = timesteps[i]
             t_next = timesteps[i + 1]
-            z = stepper(z, t, t_next, cond, w, lead)
+            z = stepper(z, t, t_next, cond, w, lead, cond_noise)
         # last step euler
-        z = self._euler_step(z, timesteps[-2], timesteps[-1], cond, w, lead)
+        z = self._euler_step(z, timesteps[-2], timesteps[-1], cond, w, lead, cond_noise)
         return z
 
     @torch.no_grad()
-    def _forward_sample(self, z, t, cond, w, lead=None):
+    def _forward_sample(self, z, t, cond, w, lead=None, cond_noise=None):
         """Velocity at (z, t), with weather CFG when cfg_scale != 1. t: (N, 1, 1, 1)"""
         if self.cfg_scale == 1.0:
-            x_pred = self.net(z, t.flatten(), cond, w, angles=self.column_angles(cond), lead=lead)
+            x_pred = self.net(z, t.flatten(), cond, w, angles=self.column_angles(cond), lead=lead, cond_noise=cond_noise)
             return (x_pred - z) / (1.0 - t).clamp_min(self.t_eps)
 
         # conditional and null-weather predictions in one batch
@@ -192,22 +240,23 @@ class Denoiser(nn.Module):
         angles = self.column_angles(cond)
         x_pred = self.net(torch.cat([z, z]), t.flatten().repeat(2), torch.cat([cond, cond]), torch.cat([w, w]), w_drop,
                           angles=None if angles is None else torch.cat([angles, angles]),
-                          lead=None if lead is None else torch.cat([lead, lead]))
+                          lead=None if lead is None else torch.cat([lead, lead]),
+                          cond_noise=None if cond_noise is None else torch.cat([cond_noise, cond_noise]))
         v_cond, v_uncond = ((x_pred - torch.cat([z, z])) / (1.0 - t.repeat(2, 1, 1, 1)).clamp_min(self.t_eps)).chunk(2)
         return v_uncond + self.cfg_scale * (v_cond - v_uncond)
 
     @torch.no_grad()
-    def _euler_step(self, z, t, t_next, cond, w, lead=None):
-        v_pred = self._forward_sample(z, t, cond, w, lead)
+    def _euler_step(self, z, t, t_next, cond, w, lead=None, cond_noise=None):
+        v_pred = self._forward_sample(z, t, cond, w, lead, cond_noise)
         z_next = z + (t_next - t) * v_pred
         return z_next
 
     @torch.no_grad()
-    def _heun_step(self, z, t, t_next, cond, w, lead=None):
-        v_pred_t = self._forward_sample(z, t, cond, w, lead)
+    def _heun_step(self, z, t, t_next, cond, w, lead=None, cond_noise=None):
+        v_pred_t = self._forward_sample(z, t, cond, w, lead, cond_noise)
 
         z_next_euler = z + (t_next - t) * v_pred_t
-        v_pred_t_next = self._forward_sample(z_next_euler, t_next, cond, w, lead)
+        v_pred_t_next = self._forward_sample(z_next_euler, t_next, cond, w, lead, cond_noise)
 
         v_pred = 0.5 * (v_pred_t + v_pred_t_next)
         z_next = z + (t_next - t) * v_pred

@@ -95,6 +95,17 @@ def get_args_parser():
     parser.add_argument('--ref_drop_prob', default=0.2, type=float,
                         help='Reference models (data.reference in the config): probability of replacing the clear-sky '
                              'reference by the missing reference (black, age -1) during training')
+    parser.add_argument('--fallback_ref_drop', action='store_true',
+                        help='Reference models with the It_prev fallback (data.reference.fallback prev24h, fallback_age '
+                             '1.0): dropping It_prev also drops the reference when it is the It_prev frame, so that the '
+                             'frame-free samples (--cond_drop_both_prob) see no real frame at all')
+    parser.add_argument('--cond_noise_max', default=0.0, type=float,
+                        help='I0 noise augmentation: in training, I0 gets noise of a level drawn uniformly in [0, max] '
+                             '(images in [-1, 1]; half white, half smooth at the patch scale, see Denoiser.noise_I0) and '
+                             'the model takes the level as an input (zero-initialised). 0 = off')
+    parser.add_argument('--cond_noise_sample', default=0.0, type=float,
+                        help='I0 noise level at sampling (online eval; evaluation scripts override it), for models '
+                             'trained with --cond_noise_max. 0 = clean I0')
 
     parser.add_argument('--seed', default=0, type=int)
     parser.add_argument('--start_epoch', default=0, type=int, metavar='N',
@@ -135,6 +146,9 @@ def get_args_parser():
     parser.add_argument('--weather_patch_size', default=2, type=int,
                         help='Patch size (in weather grid cells) for tokenizing the weather fields')
     parser.add_argument('--config', type=str, default="config.yml")
+    parser.add_argument('--accumulation', action='store_true',
+                        help='Enable the accumulation weather channels (data.accumulation of the config: snowfall, '
+                             'rainfall, melt) whatever its "enabled" says')
 
     # checkpointing
     parser.add_argument('--output_dir', default='./output_dir',
@@ -228,6 +242,9 @@ def main(args):
     if global_rank == 0 and args.output_dir is not None:
         os.makedirs(args.output_dir, exist_ok=True)
 
+    if args.accumulation:
+        assert config["data"].get("accumulation"), "--accumulation needs a data.accumulation block in {}".format(args.config)
+        config["data"]["accumulation"]["enabled"] = True
     dataset_train = get_photocast_dataloader(config)
 
     # conditioning sizes from one sample: (I0, It, It_prev, w0, wt, wt_prev, angle_mask, view_mask)
@@ -263,16 +280,27 @@ def main(args):
     # DEM (data.dem in the config): the last weather channel of every time step; recorded so that evaluation
     # scripts load it for this checkpoint
     args.use_dem = bool(getattr(dataset_train, "use_dem", False))
+    # accumulation channels (data.accumulation): the last weather channels, after the DEM; their variables and
+    # normalisation stats are recorded likewise, so evaluation uses those of training
+    args.accum = getattr(dataset_train, "accum", None)
     lead_times = config["data"]["lead_times"]
     if lead_times[0] != lead_times[1] and not args.use_lead:
         print("WARNING: several lead times ({}-{} min) without --lead_input: the model cannot tell them apart".format(
             *lead_times))
     print("Lead time input: {}".format("yes (zero-initialised)" if args.use_lead else "no"))
+    print("Frame dropout: I0 / It_prev {} each, both {}{}; weather {}; I0 noise augmentation: {}".format(
+        args.cond_drop_prob, args.cond_drop_both_prob,
+        " (with the It_prev fallback reference)" if args.fallback_ref_drop and args.use_reference else "",
+        args.weather_drop_prob,
+        "level U(0, {}) as a model input (zero-initialised), {} at sampling".format(args.cond_noise_max, args.cond_noise_sample)
+        if args.cond_noise_max > 0 else "no"))
     args.weather_times = 3
     assert w0.shape[1] == w0.shape[2], "weather crops must be square, got {}".format(tuple(w0.shape[1:]))
     args.weather_size = w0.shape[1]
     print("Conditioning: {} frame channels, {} x {} weather channels{} on a {}x{} grid ({} tokens)".format(
-        args.cond_channels, args.weather_times, args.weather_channels, " (incl. DEM)" if args.use_dem else "",
+        args.cond_channels, args.weather_times, args.weather_channels,
+        " (incl. {})".format(" and ".join(n for n, on in (("DEM", args.use_dem), ("accumulation", args.accum is not None)) if on))
+        if args.use_dem or args.accum is not None else "",
         args.weather_size, args.weather_size, args.weather_times * (args.weather_size // args.weather_patch_size) ** 2))
 
     # record of the cameras that loaded

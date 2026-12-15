@@ -12,6 +12,7 @@ import numpy as np
 import xarray as xr
 from tqdm import tqdm
 import os
+from accumulation import channels_from_totals, cum_name
 
 DEM_MIN, DEM_MAX = 0.0, 4545.0  # metres, global DEM scaling (highest Swiss summit about 4634 m, at 1 km cells 4545 m)
 
@@ -374,7 +375,8 @@ class Photocast2DDatasetZarr(Dataset):
                  lead_weights=None,
                  stale_i0=None,
                  prev_offset=1440,
-                 min_sun_elev=None):
+                 min_sun_elev=None,
+                 accum=None):
         """
         Args:
             csv_file: Contains information on the timesteps available for training
@@ -417,6 +419,14 @@ class Photocast2DDatasetZarr(Dataset):
                 +24h models, whose I0 is the frame 24h before the target: It_prev is then the day before I0)
             min_sun_elev: None, or the minimum solar elevation in degrees of the three frames of a triple (daylight
                 samples only)
+            accum: None, or the accumulation channels (open_accum): {"store": running totals of snowfall, rainfall
+                and potential melt (scripts/accum_to_zarr.py, accumulation.overnight_snow), "variables": e.g.
+                ["snowfall", "rainfall", "melt"], "stats": {variable: (mean, std) of log1p(mm)}}. Every weather time
+                step then gets len(variables) + 1 more channels, after the DEM: accumulation.accumulation_channels of
+                the window since the previous frame of the sample (wt over (I0, It], w0 over (It_prev, I0], wt_prev
+                over the 24h before It_prev), then its coverage (share of hours with KENDA fields). The hourly
+                TOT_PREC_1H only covers the last hour of a step (1 of 24 hours for the +24h jump): this tells the
+                model whether it snowed, rained or thawed in between.
         Samples also hold "lead": the lead time It - I0 in hours (a float32 scalar tensor).
         """
         self.data = pd.read_csv(csv_file, index_col=0)
@@ -460,6 +470,11 @@ class Photocast2DDatasetZarr(Dataset):
 
         # Static elevation crop of the camera, (1, H_w, W_w), cut once
         self.dem_crop = self.get_dem_crop(dem) if dem is not None else None
+
+        # Running accumulation totals on the cells of the weather crop (read lazily, 4 hours per sample)
+        self.accum = accum
+        if accum is not None:
+            self.set_accum_crop(accum)
 
         self.img_transform = img_transform
         self.tf_expand = PanoramaExpand(angle=self.data["angle"].iloc[0])
@@ -562,6 +577,39 @@ class Photocast2DDatasetZarr(Dataset):
         # Invert y-axis to have N pointing up (as the weather); cells without elevation (outside the DEM) -> 0 m
         dem = torch.flip(torch.from_numpy(values), dims=(0,))
         return normalize_dem(dem).nan_to_num(0.0)[None]
+
+    def set_accum_crop(self, accum):
+        """Lazy crop of the running accumulation totals (accum["store"], scripts/accum_to_zarr.py) on the cells of the
+        weather crop, and the valid-hour counts (HOURS_CUM, in memory)"""
+        store = accum["store"]
+        self.accum_read = sorted({s for v in accum["variables"] for s in
+                                  (("snowfall", "rainfall") if v == "precip" else (v,))})
+        crop = store[[cum_name(v) for v in self.accum_read]].sel(
+            x=slice(self.bbox[0], self.bbox[2]), y=slice(self.bbox[1], self.bbox[3]))
+        grid = self._weather_ds.sel(x=slice(self.bbox[0], self.bbox[2]), y=slice(self.bbox[1], self.bbox[3]))
+        assert np.array_equal(crop.x.values, grid.x.values) and np.array_equal(crop.y.values, grid.y.values), \
+            "the accumulation store is not on the weather grid around bbox {} (scripts/accum_to_zarr.py)".format(self.bbox)
+        self.accum_crop = crop.transpose("datetime", "y", "x")
+        self.accum_times = pd.DatetimeIndex(store["datetime"].values)
+        self.accum_hours = accum["hours"]
+
+    def accum_totals(self, dt):
+        """Running totals at the hour dt: {variable: (H_w, W_w) mm, "hours": valid hours}; 0 before the store starts"""
+        i = self.accum_times.get_loc(dt) if dt >= self.accum_times[0] else None
+        shape = (self.accum_crop.sizes["y"], self.accum_crop.sizes["x"])
+        tot = {v: (np.zeros(shape, dtype=np.float32) if i is None else self.accum_crop[cum_name(v)].isel(datetime=i).values)
+               for v in self.accum_read}
+        if "precip" in self.accum["variables"]:
+            tot["precip"] = tot["snowfall"] + tot["rainfall"]
+        tot["hours"] = 0 if i is None else int(self.accum_hours[i])
+        return tot
+
+    def accum_channels(self, start, end, totals):
+        """accumulation.accumulation_channels of the window (start, end] from the running totals ({time: totals}),
+        (len(variables) + 1, H_w, W_w) with N up"""
+        n = int((end - start) / pd.Timedelta(1, "h"))
+        ch = channels_from_totals(totals[start], totals[end], n, self.accum["variables"], self.accum["stats"])
+        return torch.flip(torch.from_numpy(ch), dims=(1,))
 
     def stale_frame(self, I0_idx):
         """(row of the image used as I0, its age in hours): with probability stale_i0.prob the frame k hours before
@@ -700,6 +748,13 @@ class Photocast2DDatasetZarr(Dataset):
         I0, It, It_prev = frames[:3]
 
         w0, wt, wt_prev = (self.prepare_weather(w) for w in (w0, wt, wt_prev))
+        if self.accum is not None:
+            # snowfall / rainfall / melt since the previous frame of the sample, then coverage (the last channels)
+            t_prev, t0, t = times
+            windows = [(t_prev - pd.Timedelta(1, "D"), t_prev), (min(t_prev, t0), t0), (min(t0, t), t)]
+            totals = {dt: self.accum_totals(dt) for dt in {d for w in windows for d in w}}
+            wt_prev, w0, wt = (torch.cat([w, self.accum_channels(a, b, totals)], dim=0)
+                               for w, (a, b) in zip((wt_prev, w0, wt), windows))
 
         sample = {}
         sample["tensors"] = (I0, It, It_prev, w0, wt, wt_prev, angle_mask, view_mask)
@@ -804,6 +859,61 @@ def open_dem(cfg, required=False):
         return None
     return xr.open_zarr(dem["path"], consolidated=True)["DEM"].load()
 
+
+ACCUM_DEFAULT_VARIABLES = ["snowfall", "rainfall", "melt"]
+
+
+def accum_from_cfg(cfg):
+    """Accumulation channel settings (data.accumulation in the config), None when absent or not enabled"""
+    acc = cfg["data"].get("accumulation")
+    if not acc or not acc.get("enabled", True):
+        return None
+    return acc
+
+
+def load_accum_stats(path, variables):
+    """{variable: (mean, std) of log1p(mm)} from the npz of scripts/accum_stats.py"""
+    f = np.load(path)
+    missing = [v for v in variables if v not in f]
+    assert not missing, "accumulation variables {} not in {} (scripts/accum_stats.py)".format(missing, path)
+    return {v: (float(f[v][0]), float(f[v][1])) for v in variables}
+
+
+def open_accum(cfg, required=False, recorded=None):
+    """
+    Accumulation channels (data.accumulation in the config) for Photocast2DDatasetZarr(accum=...): {"store": the
+    running totals of scripts/accum_to_zarr.py, opened lazily and shared by every camera, "hours": its valid-hour
+    counts, "variables", "stats", "phase_temperature"}; None when data.accumulation is not enabled.
+    required: the model was trained with them, so they must be configured. recorded: the settings a checkpoint was
+    trained with (train_args.accum: variables and stats), used instead of the config's so evaluation matches training;
+    the config then only gives the store's path (data.accumulation.path, whether enabled or not).
+    """
+    # a checkpoint's recorded settings only need the store's path (enabled or not)
+    acc = accum_from_cfg(cfg) if recorded is None else cfg["data"].get("accumulation")
+    if acc is None:
+        assert not required, "the model takes accumulation weather channels: set data.accumulation in the config"
+        return None
+    store = xr.open_zarr(acc["path"], consolidated=True, chunks=None)
+    phase = (recorded or acc).get("phase_temperature", "wet_bulb")
+    assert store.attrs.get("phase_temperature") == phase, "{} was built with phase temperature {}, not {}".format(
+        acc["path"], store.attrs.get("phase_temperature"), phase)
+    if recorded is not None:
+        variables, stats = list(recorded["variables"]), {v: tuple(recorded["stats"][v]) for v in recorded["variables"]}
+    else:
+        variables = list(acc.get("variables") or ACCUM_DEFAULT_VARIABLES)
+        # None until scripts/accum_stats.py has written the file (training then stops with a message)
+        stats = load_accum_stats(acc["stats"], variables) if acc.get("stats") and os.path.exists(acc["stats"]) else None
+    return dict(store=store, hours=store["HOURS_CUM"].values, variables=variables, stats=stats, phase_temperature=phase,
+                path=acc["path"])
+
+
+def accum_record(accum):
+    """What a checkpoint records of its accumulation channels (train_args.accum), None without them"""
+    if accum is None:
+        return None
+    return dict(variables=list(accum["variables"]), stats={v: list(accum["stats"][v]) for v in accum["variables"]},
+                phase_temperature=accum["phase_temperature"])
+
 CAMERA_CSV_DIRS = ("2026-11-25_train_cams", "2026-11-25_test_cams")  # searched in order (test: held-out cameras)
 
 def camera_csv_path(cfg, camera):
@@ -852,6 +962,9 @@ def get_photocast_dataloader(cfg):
 
     shared_weather = open_weather(cfg)
     dem = open_dem(cfg)
+    accum = open_accum(cfg)
+    assert accum is None or accum["stats"] is not None, \
+        "data.accumulation needs its stats: run scripts/accum_stats.py and set data.accumulation.stats"
 
     datasets = []
     cameras = []
@@ -877,6 +990,7 @@ def get_photocast_dataloader(cfg):
                                        lead_time_interval=cfg["data"].get("lead_time_interval", 10),
                                        lead_weights=cfg["data"].get("lead_weights"),
                                        stale_i0=stale_i0_from_cfg(cfg),
+                                       accum=accum,
                                        **triple_kwargs_from_cfg(cfg))
             )
             cameras.append(camera)
@@ -887,10 +1001,14 @@ def get_photocast_dataloader(cfg):
     dataset = torch.utils.data.ConcatDataset(datasets)
     dataset.cameras = cameras
     dataset.use_dem = dem is not None
+    dataset.accum = accum_record(accum)
     dataset.widths = np.concatenate([np.full(len(d), d.width) for d in datasets]) if native_size is not None else None
     print(f"Loaded {len(cameras)}/{len(cfg['data']['train'])} cameras, {len(dataset)} samples")
     if dem is not None:
         print(f"DEM from {dem_from_cfg(cfg)['path']}: one extra weather channel per time step")
+    if accum is not None:
+        print(f"Accumulation from {accum['path']}: {len(accum['variables']) + 1} extra weather channels per time step "
+              f"({', '.join(accum['variables'])} since the previous frame, coverage; {accum['phase_temperature']} phase)")
     leads = np.concatenate([(d.times[d.pairs[:, 2]] - d.times[d.pairs[:, 1]]) / np.timedelta64(1, "m") for d in datasets])
     values, counts = np.unique(leads, return_counts=True)
     print("Lead times: " + ", ".join(f"+{v / 60:g}h {100 * c / max(len(leads), 1):.0f}%" for v, c in zip(values, counts)))

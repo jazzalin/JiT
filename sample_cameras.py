@@ -37,7 +37,7 @@ from PIL import Image, ImageDraw
 
 from denoiser import Denoiser
 from photocast_dataloader import (Photocast2DDatasetZarr, get_photocast_transforms, camera_csv_path, reference_from_cfg,
-                                  open_weather, open_dem, weather_variables_from_cfg, triple_kwargs_from_cfg)
+                                  open_weather, open_dem, open_accum, weather_variables_from_cfg, triple_kwargs_from_cfg)
 
 
 def get_args_parser():
@@ -271,6 +271,7 @@ def main(args):
 
     shared_weather = open_weather(cfg)
     dem = open_dem(cfg, required=True) if getattr(train_args, 'use_dem', False) else None
+    accum = open_accum(cfg, required=True, recorded=train_args.accum) if getattr(train_args, 'accum', None) else None
     weight_keys = {'1': 'model_ema1', '2': 'model_ema2', 'none': 'model'}
     settings = [(e, c) for e in args.ema for c in args.cfg]
     if any(c != 1.0 for c in args.cfg) and getattr(train_args, 'weather_drop_prob', 0.0) == 0:
@@ -301,7 +302,8 @@ def main(args):
                                                  lead_time_interval=cfg['data'].get('lead_time_interval', 10),
                                                  date_ranges=cfg['data'].get('date_ranges'), minutes=cfg['data'].get('minutes'),
                                                  native_size=native_size,
-                                                 reference=reference, dem=dem, **triple_kwargs_from_cfg(cfg))
+                                                 reference=reference, dem=dem, accum=accum,
+                                                 **triple_kwargs_from_cfg(cfg))
             except (FileNotFoundError, IndexError) as e:
                 print('  skipping {}: {}'.format(camera, e))
                 continue

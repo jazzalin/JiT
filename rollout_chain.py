@@ -43,7 +43,7 @@ import yaml
 
 from denoiser import Denoiser
 from photocast_dataloader import (Photocast2DDatasetZarr, get_photocast_transforms, camera_csv_path, reference_from_cfg,
-                                  open_weather, open_dem, weather_variables_from_cfg, triple_kwargs_from_cfg)
+                                  open_weather, open_dem, open_accum, weather_variables_from_cfg, triple_kwargs_from_cfg)
 from rollout_cameras import load_chain, load_reference_index, psnr, detail, hwc
 from sample_cameras import resolve_checkpoint, to_unit, annotated_grid, save_image
 
@@ -69,6 +69,10 @@ def get_args_parser():
     parser.add_argument('--ema', default='1', choices=['1', '2', 'none'])
     parser.add_argument('--cfg_day', default=1.0, type=float, help='Weather CFG scale of the day model')
     parser.add_argument('--cfg_jump', default=1.0, type=float, help='Weather CFG scale of the +24h model')
+    parser.add_argument('--cond_noise_day', default=None, type=float,
+                        help='I0 noise level of the day model (models trained with --cond_noise_max; default: its '
+                             'training --cond_noise_sample, 0 = clean I0)')
+    parser.add_argument('--cond_noise_jump', default=None, type=float, help='Likewise for the +24h model')
     parser.add_argument('--day2_prev', default='forecast', choices=['forecast', 'real'],
                         help='It_prev of the day-2 steps: the day-1 forecast at that time (default, no real frame after '
                              't0) or the real day-1 frame (an upper bound)')
@@ -87,8 +91,9 @@ def load_model(path, args, device):
     train_args.num_sampling_steps = args.num_sampling_steps
     model = Denoiser(train_args).to(device).eval()
     model.load_state_dict(ckpt[{'1': 'model_ema1', '2': 'model_ema2', 'none': 'model'}[args.ema]])
-    print('{}: epoch {}, lead input {}, DEM {}, reference {}'.format(
-        path, ckpt.get('epoch', -1), model.use_lead, getattr(train_args, 'use_dem', False), model.use_reference))
+    print('{}: epoch {}, lead input {}, DEM {}, accumulation {}, reference {}'.format(
+        path, ckpt.get('epoch', -1), model.use_lead, getattr(train_args, 'use_dem', False),
+        (getattr(train_args, 'accum', None) or {}).get('variables'), model.use_reference))
     return model, train_args, path
 
 
@@ -106,6 +111,7 @@ class Side:
         assert not model.use_reference or self.reference is not None, \
             '{} model takes a reference frame: enable data.reference in its config'.format(name)
         self.dem = open_dem(cfg, required=True) if getattr(train_args, 'use_dem', False) else None
+        self.accum = open_accum(cfg, required=True, recorded=train_args.accum) if getattr(train_args, 'accum', None) else None
         self.weather = weather
         self.fallback = (self.reference or {}).get('fallback', 'none')
 
@@ -117,7 +123,8 @@ class Side:
                                       viewshed_radius=cfg['data']['viewshed_radius'], img_transform=self.transform,
                                       lead_times=[self.lead_min, self.lead_min], date_ranges=cfg['data'].get('date_ranges'),
                                       minutes=cfg['data'].get('minutes'), native_size=self.native_size,
-                                      reference=self.reference, dem=self.dem, **triple_kwargs_from_cfg(cfg))
+                                      reference=self.reference, dem=self.dem, accum=self.accum,
+                                      **triple_kwargs_from_cfg(cfg))
 
 
 def by_i0(ds):
@@ -134,6 +141,11 @@ def main(args):
     jump_model, jump_args, jump_path = load_model(args.jump_checkpoint, args, device)
     assert tuple(day_model.img_size) == tuple(jump_model.img_size), 'the two models must have the same image size'
     day_model.cfg_scale, jump_model.cfg_scale = args.cfg_day, args.cfg_jump
+    for model, level in ((day_model, args.cond_noise_day), (jump_model, args.cond_noise_jump)):
+        if level is not None:
+            assert level == 0 or model.cond_noise_max > 0, 'I0 noise for a model trained without it (--cond_noise_max)'
+            model.cond_noise_sample = level
+    noise_note = lambda m: ', I0 noise {}'.format(m.cond_noise_sample) if m.cond_noise_max > 0 else ''
 
     L = int(args.step_min or day_cfg['data']['lead_times'][1])
     K = args.day_steps
@@ -151,7 +163,8 @@ def main(args):
     leads1 = [(k + 1) * L / 60 for k in range(K)]
     leads2 = [24 + h for h in leads1]
     names = ['+{:g}h'.format(h) for h in leads1] + ['+24h'] + ['+{:g}h'.format(h) for h in leads2]
-    print('Day model {} (step {} min, CFG {}), jump model {} (CFG {})'.format(day_path, L, args.cfg_day, jump_path, args.cfg_jump))
+    print('Day model {} (step {} min, CFG {}{}), jump model {} (CFG {}{})'.format(
+        day_path, L, args.cfg_day, noise_note(day_model), jump_path, args.cfg_jump, noise_note(jump_model)))
     print('Leads:', ', '.join(names), '| day-2 It_prev:', args.day2_prev)
 
     def gen(side, smp, I0, k, It_prev=None):
@@ -279,7 +292,7 @@ def main(args):
     os.makedirs(args.output_dir, exist_ok=True)
     json.dump(metrics, open(os.path.join(args.output_dir, 'metrics.json'), 'w'), indent=1)
     json.dump(dict(day_checkpoint=day_path, jump_checkpoint=jump_path, step_min=L, day_steps=K, cfg_day=args.cfg_day,
-                   cfg_jump=args.cfg_jump, ema=args.ema, day2_prev=args.day2_prev, seeds=S, leads=summary),
+                   cfg_jump=args.cfg_jump, cond_noise_day=day_model.cond_noise_sample, cond_noise_jump=jump_model.cond_noise_sample, ema=args.ema, day2_prev=args.day2_prev, seeds=S, leads=summary),
               open(os.path.join(args.output_dir, 'summary.json'), 'w'), indent=1)
     print('== {} chained rollouts, PSNR (dB) per lead'.format(len(metrics)))
     print('   {:>6} | {:>7} {:>7} {:>9} {:>7} | {:>6}'.format('lead', 'chain', 'persist', 'yesterday', 'oracle', 'detail'))

@@ -239,7 +239,8 @@ class JiT(nn.Module):
         turn_tokens=48,
         fused_attn=False,
         grad_ckpt=False,
-        lead_input=False
+        lead_input=False,
+        cond_noise_input=False
     ):
         super().__init__()
         # recompute each block's activations in the backward pass instead of storing them (saves memory, ~30% slower)
@@ -266,6 +267,9 @@ class JiT(nn.Module):
         # lead time (It - I0, hours) embed, added to the adaLN conditioning like the time embedding. Its output layer
         # starts at zero, so a model initialised from one without it (init_from) starts out unchanged
         self.lead_embedder = TimestepEmbedder(hidden_size) if lead_input else None
+        # I0 noise level embed (noise augmentation of the I0 frame, see Denoiser.noise_I0), likewise added to the adaLN
+        # conditioning with a zero-initialised output layer
+        self.cond_noise_embedder = TimestepEmbedder(hidden_size) if cond_noise_input else None
 
         # linear embed of the noisy image channel-concatenated with the conditioning frames
         self.x_embedder = BottleneckPatchEmbed(self.input_size, patch_size, in_channels + cond_channels, bottleneck_dim, hidden_size, bias=True,
@@ -350,10 +354,11 @@ class JiT(nn.Module):
 
         nn.init.normal_(self.t_embedder.mlp[0].weight, std=0.02)
         nn.init.normal_(self.t_embedder.mlp[2].weight, std=0.02)
-        if self.lead_embedder is not None:
-            nn.init.normal_(self.lead_embedder.mlp[0].weight, std=0.02)
-            nn.init.constant_(self.lead_embedder.mlp[2].weight, 0)
-            nn.init.constant_(self.lead_embedder.mlp[2].bias, 0)
+        for embedder in (self.lead_embedder, self.cond_noise_embedder):
+            if embedder is not None:
+                nn.init.normal_(embedder.mlp[0].weight, std=0.02)
+                nn.init.constant_(embedder.mlp[2].weight, 0)
+                nn.init.constant_(embedder.mlp[2].bias, 0)
 
         # Zero-out adaLN modulation layers:
         for block in self.blocks:
@@ -382,7 +387,11 @@ class JiT(nn.Module):
         imgs = x.reshape(shape=(x.shape[0], c, h * p, w * p))
         return imgs
 
-    def forward(self, x, t, cond, w, w_drop=None, angles=None, lead=None):
+    # the I0 noise level (in image units, images in [-1, 1]) is scaled before its sinusoidal embedding, so that levels
+    # 0-0.5 span several periods of the embedding frequencies (as the lead time in hours does)
+    COND_NOISE_EMBED_SCALE = 100.0
+
+    def forward(self, x, t, cond, w, w_drop=None, angles=None, lead=None, cond_noise=None):
         """
         x: (N, C, H, W) noisy image
         t: (N,)
@@ -391,6 +400,7 @@ class JiT(nn.Module):
         w_drop: (N,) bool, samples whose weather is replaced by the null weather tokens
         angles: (N, W) azimuth in radians of every column (cylindrical models only)
         lead: (N,) lead time It - I0 in hours (models with lead_input only)
+        cond_noise: (N,) noise level of the I0 frame (models with cond_noise_input only; None: clean I0, level 0)
         """
         grid_size = (x.shape[-2] // self.patch_size, x.shape[-1] // self.patch_size)
         # weather tokens (shared embedder per time + spatial and time-slot embeddings), pooled into the time embedding for adaLN
@@ -404,6 +414,10 @@ class JiT(nn.Module):
         if self.lead_embedder is not None:
             assert lead is not None, "the model takes the lead time: pass lead (hours, one per sample)"
             c = c + self.lead_embedder(lead.reshape(-1).to(t.dtype))
+        if self.cond_noise_embedder is not None:
+            if cond_noise is None:
+                cond_noise = torch.zeros(x.shape[0], device=x.device)
+            c = c + self.cond_noise_embedder(cond_noise.reshape(-1).to(t.dtype) * self.COND_NOISE_EMBED_SCALE)
 
         # forward JiT
         x = self.x_embedder(torch.cat([x, cond], dim=1))
