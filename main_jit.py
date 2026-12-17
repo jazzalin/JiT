@@ -106,6 +106,10 @@ def get_args_parser():
     parser.add_argument('--cond_noise_sample', default=0.0, type=float,
                         help='I0 noise level at sampling (online eval; evaluation scripts override it), for models '
                              'trained with --cond_noise_max. 0 = clean I0')
+    parser.add_argument('--cond_noise_prev', action='store_true',
+                        help='With --cond_noise_max: It_prev gets noise of the same level as I0 (its own noise draw), '
+                             'so that high levels hide both recent frames together; the level input is shared. '
+                             'Sampling noises both with cond_noise_sample')
 
     parser.add_argument('--seed', default=0, type=int)
     parser.add_argument('--start_epoch', default=0, type=int, metavar='N',
@@ -292,8 +296,10 @@ def main(args):
         args.cond_drop_prob, args.cond_drop_both_prob,
         " (with the It_prev fallback reference)" if args.fallback_ref_drop and args.use_reference else "",
         args.weather_drop_prob,
-        "level U(0, {}) as a model input (zero-initialised), {} at sampling".format(args.cond_noise_max, args.cond_noise_sample)
+        "level U(0, {}) as a model input (zero-initialised), {} at sampling{}".format(
+            args.cond_noise_max, args.cond_noise_sample, ", It_prev too (same level)" if args.cond_noise_prev else "")
         if args.cond_noise_max > 0 else "no"))
+    assert not args.cond_noise_prev or args.cond_noise_max > 0, '--cond_noise_prev needs --cond_noise_max > 0'
     args.weather_times = 3
     assert w0.shape[1] == w0.shape[2], "weather crops must be square, got {}".format(tuple(w0.shape[1:]))
     args.weather_size = w0.shape[1]
@@ -313,16 +319,17 @@ def main(args):
         # batches of one width; fixed-length epochs with steps_per_epoch > 0
         batch_sampler_train = WidthBinBatchSampler(
             dataset_train.widths, args.batch_size, num_batches=args.steps_per_epoch or None,
-            num_replicas=num_tasks, rank=global_rank, seed=args.seed
+            num_replicas=num_tasks, rank=global_rank, seed=args.seed, weights=dataset_train.sample_weights
         )
         sampler_train = None
     elif args.steps_per_epoch > 0:
         # fixed-length epochs: a new random subset of steps_per_epoch batches per GPU each epoch
         sampler_train = RandomSubsetSampler(
             dataset_train, num_samples=args.steps_per_epoch * args.batch_size,
-            num_replicas=num_tasks, rank=global_rank, seed=args.seed
+            num_replicas=num_tasks, rank=global_rank, seed=args.seed, weights=dataset_train.sample_weights
         )
     else:
+        assert dataset_train.sample_weights is None, 'data.accum_oversample needs --steps_per_epoch or native crops'
         sampler_train = torch.utils.data.DistributedSampler(
             dataset_train, num_replicas=num_tasks, rank=global_rank, shuffle=True
         )

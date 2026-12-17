@@ -74,7 +74,7 @@ def get_args_parser():
     parser.add_argument('--cfg', nargs='+', default=[1.0], type=float, help='Weather CFG scales')
     parser.add_argument('--cond_noise', default=None, type=float,
                         help='I0 noise level (models trained with --cond_noise_max; default: the training '
-                             '--cond_noise_sample, 0 = clean I0)')
+                             '--cond_noise_sample, 0 = clean I0); models trained with --cond_noise_prev noise It_prev too')
     parser.add_argument('--seed', default=0, type=int)
     parser.add_argument('--no_reference', action='store_true',
                         help='Reference models: roll out without the clear-sky reference (black, age -1)')
@@ -89,6 +89,9 @@ def get_args_parser():
                              'It_prev = the real frame 24h before the target, Iref = the reference frame')
     parser.add_argument('--t_start', default=0.0, type=float,
                         help='Start time of the sampling ODE for --init (0 = pure noise, 1 = the start image)')
+    parser.add_argument('--mean_start', default=0.0, type=float,
+                        help='Mean start: sampling starts from the model\'s one-step mean prediction noised to this time, '
+                             'so the seeds share the large-scale weather (0 = off, e.g. 0.1; not with --init)')
     parser.add_argument('--no_quantize', action='store_true',
                         help='Feed the float forecast back as I0 (default: quantized to 8 bits, like a saved image)')
     parser.add_argument('--crop', default='center', choices=['center'],
@@ -182,7 +185,8 @@ def load_chain(ds, chain, seed, ref_index, reference, lead_min, use_reference, f
         else:
             best, age, c_paths, _ = select_references(
                 ref_index, np.repeat(t0, len(chain)), targets, max_age_days=reference.get('max_age_days', 14),
-                tod_window_min=reference.get('tod_window_min', 60), quantile=reference.get('quantile', 0.9))
+                tod_window_min=reference.get('tod_window_min', 60), quantile=reference.get('quantile', 0.9),
+                min_age_days=reference.get('min_age_days', 0.0))
             assert np.array_equal(c_paths, ds.ref_paths), 'reference candidates differ from the dataset'
         n_cand = len(ds.ref_paths)
         fb_paths, fb_times = [], []
@@ -240,7 +244,13 @@ def main(args):
         assert args.cond_noise == 0 or model.cond_noise_max > 0, 'I0 noise for a model trained without it (--cond_noise_max)'
         model.cond_noise_sample = args.cond_noise
     if model.cond_noise_max > 0:
-        print('I0 noise level {} (trained with U(0, {}))'.format(model.cond_noise_sample, model.cond_noise_max))
+        print('{} noise level {} (trained with U(0, {}))'.format('I0 + It_prev' if model.cond_noise_prev else 'I0',
+                                                               model.cond_noise_sample, model.cond_noise_max))
+    assert 0.0 <= args.mean_start < 1.0 and (args.mean_start == 0 or args.init == 'none'), \
+        '--mean_start must be in [0, 1) and cannot be combined with --init'
+    model.mean_start = args.mean_start
+    if args.mean_start > 0:
+        print('Mean start at t = {}'.format(args.mean_start))
     # rollout step: a model without the lead input only knows its single training lead, which the config gives when
     # it lists one lead; otherwise (e.g. an older checkpoint with a newer, multi-lead config) pass it with --step_min
     train_leads = cfg['data']['lead_times']
@@ -421,7 +431,7 @@ def main(args):
             with open(os.path.join(setting_dir, 'metrics.json'), 'w') as f:
                 json.dump(metrics, f, indent=1)
             with open(os.path.join(setting_dir, 'summary.json'), 'w') as f:
-                json.dump(dict(checkpoint=ckpt_path, ema=ema, cfg=cfg_scale, cond_noise=model.cond_noise_sample, reference=use_reference,
+                json.dump(dict(checkpoint=ckpt_path, ema=ema, cfg=cfg_scale, cond_noise=model.cond_noise_sample, mean_start=model.mean_start, reference=use_reference,
                                quantized=not args.no_quantize, init=args.init, t_start=args.t_start,
                                steps=summary), f, indent=1)
 

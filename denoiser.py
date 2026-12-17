@@ -57,6 +57,9 @@ class Denoiser(nn.Module):
         # cond_noise_sample (0: clean I0)
         self.cond_noise_max = getattr(args, 'cond_noise_max', 0.0)
         self.cond_noise_sample = getattr(args, 'cond_noise_sample', 0.0)
+        # with cond_noise_prev, It_prev gets noise of the same level (its own draw), in training and sampling: high
+        # levels then hide both recent frames together, and the level input describes both
+        self.cond_noise_prev = getattr(args, 'cond_noise_prev', False)
 
         # ema
         self.ema_decay1 = args.ema_decay1
@@ -69,6 +72,8 @@ class Denoiser(nn.Module):
         self.steps = args.num_sampling_steps
         # weather CFG: v(weather) + (cfg_scale - 1) * (v(weather) - v(null weather)), frames always kept
         self.cfg_scale = getattr(args, 'cfg', 1.0)
+        # mean start (sampling only, see generate): 0 = off, else the time the model's mean prediction is noised to
+        self.mean_start = getattr(args, 'mean_start', 0.0)
 
     # channels of cond (see make_conditioning): I0 (3), It_prev (3), angle_mask (cos, sin, 0), view_mask (1)
     # [, Iref (3), ref_age (1)]
@@ -125,6 +130,7 @@ class Denoiser(nn.Module):
 
     def noise_I0(self, I0, view_mask, sigma):
         """
+        (Also used for It_prev with cond_noise_prev.)
         I0 + sigma * noise inside the field of view (view_mask > 0), sigma: (N,). The noise is half white, half smooth
         at the patch scale (unit-variance noise on the patch grid, bilinearly upsampled and renormalised), mixed to unit
         variance: white noise alone is averaged out by the patch embedding and would only hide the fine detail, the
@@ -152,6 +158,8 @@ class Denoiser(nn.Module):
                 # noise first, so that dropped frames stay exactly black
                 cond_noise = torch.rand(I0.shape[0], device=I0.device) * self.cond_noise_max
                 I0 = self.noise_I0(I0, view_mask, cond_noise)
+                if self.cond_noise_prev:
+                    It_prev = self.noise_I0(It_prev, view_mask, cond_noise)
             I0, It_prev, prev_dropped = self.drop_frames(I0, It_prev)
             w_drop = torch.rand(x.shape[0], device=x.device) < self.weather_drop_prob
             if self.use_reference and Iref is not None:
@@ -189,9 +197,14 @@ class Denoiser(nn.Module):
         z = t_start * x_init + (1 - t_start) * noise, i.e. x_init noised to time t_start, and integrates
         from t_start to 1. The number of steps is scaled by (1 - t_start) to keep the step size unchanged.
 
+        Mean start (self.mean_start > 0, without x_init): x_init is the model's own one-step prediction from pure noise
+        (an Euler step from t = 0 to 1, with CFG), i.e. its conditional mean, noised back to t = mean_start with the
+        same initial noise. The large-scale content (cloud cover, fog, light) then comes from the mean instead of the
+        noise, so the seeds agree on it and differ in the details. One extra prediction, (1 - mean_start) of the steps.
+
         lead: (N,) lead time It - I0 in hours, for models with the lead input (use_lead).
         Models trained with I0 noise augmentation get I0 noised with cond_noise_sample (after drawing the initial
-        noise, so the latter does not depend on it)."""
+        noise, so the latter does not depend on it), and It_prev too with cond_noise_prev (after I0)."""
         assert lead is not None or not self.use_lead, 'the model takes the lead time: pass lead (hours, one per sample)'
         device = I0.device
         bsz = I0.size(0)
@@ -201,8 +214,14 @@ class Denoiser(nn.Module):
             cond_noise = torch.full((bsz,), float(self.cond_noise_sample), device=device)
             if self.cond_noise_sample > 0:
                 I0 = self.noise_I0(I0, view_mask, cond_noise)
+                if self.cond_noise_prev:
+                    It_prev = self.noise_I0(It_prev, view_mask, cond_noise)
         cond, w = self.make_conditioning(I0, It_prev, w0, wt, wt_prev, angle_mask, view_mask, Iref, ref_age)
         steps = self.steps
+        if x_init is None and self.mean_start > 0:
+            t0 = torch.zeros(bsz, 1, 1, 1, device=device)
+            x_init = self._euler_step(z, t0, torch.ones_like(t0), cond, w, lead, cond_noise).clamp(-1, 1)
+            t_start = self.mean_start
         if x_init is not None and t_start > 0:
             assert 0.0 < t_start < 1.0, 't_start must be in (0, 1)'
             z = t_start * x_init.to(z.dtype) + (1 - t_start) * z

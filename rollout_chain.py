@@ -71,8 +71,12 @@ def get_args_parser():
     parser.add_argument('--cfg_jump', default=1.0, type=float, help='Weather CFG scale of the +24h model')
     parser.add_argument('--cond_noise_day', default=None, type=float,
                         help='I0 noise level of the day model (models trained with --cond_noise_max; default: its '
-                             'training --cond_noise_sample, 0 = clean I0)')
+                             'training --cond_noise_sample, 0 = clean I0); models trained with --cond_noise_prev '
+                             'noise It_prev too')
     parser.add_argument('--cond_noise_jump', default=None, type=float, help='Likewise for the +24h model')
+    parser.add_argument('--mean_start', default=0.0, type=float,
+                        help='Mean start of every step (both models): sampling starts from the model\'s one-step mean '
+                             'prediction noised to this time, so the seeds share the large-scale weather (0 = off, e.g. 0.1)')
     parser.add_argument('--day2_prev', default='forecast', choices=['forecast', 'real'],
                         help='It_prev of the day-2 steps: the day-1 forecast at that time (default, no real frame after '
                              't0) or the real day-1 frame (an upper bound)')
@@ -145,7 +149,11 @@ def main(args):
         if level is not None:
             assert level == 0 or model.cond_noise_max > 0, 'I0 noise for a model trained without it (--cond_noise_max)'
             model.cond_noise_sample = level
-    noise_note = lambda m: ', I0 noise {}'.format(m.cond_noise_sample) if m.cond_noise_max > 0 else ''
+    assert 0.0 <= args.mean_start < 1.0, '--mean_start must be in [0, 1)'
+    day_model.mean_start = jump_model.mean_start = args.mean_start
+    noise_note = lambda m: (', {} noise {}'.format('I0 + It_prev' if m.cond_noise_prev else 'I0', m.cond_noise_sample)
+                            if m.cond_noise_max > 0 else '') + \
+        (', mean start t={}'.format(m.mean_start) if m.mean_start > 0 else '')
 
     L = int(args.step_min or day_cfg['data']['lead_times'][1])
     K = args.day_steps
@@ -292,7 +300,7 @@ def main(args):
     os.makedirs(args.output_dir, exist_ok=True)
     json.dump(metrics, open(os.path.join(args.output_dir, 'metrics.json'), 'w'), indent=1)
     json.dump(dict(day_checkpoint=day_path, jump_checkpoint=jump_path, step_min=L, day_steps=K, cfg_day=args.cfg_day,
-                   cfg_jump=args.cfg_jump, cond_noise_day=day_model.cond_noise_sample, cond_noise_jump=jump_model.cond_noise_sample, ema=args.ema, day2_prev=args.day2_prev, seeds=S, leads=summary),
+                   cfg_jump=args.cfg_jump, cond_noise_day=day_model.cond_noise_sample, cond_noise_jump=jump_model.cond_noise_sample, mean_start=args.mean_start, ema=args.ema, day2_prev=args.day2_prev, seeds=S, leads=summary),
               open(os.path.join(args.output_dir, 'summary.json'), 'w'), indent=1)
     print('== {} chained rollouts, PSNR (dB) per lead'.format(len(metrics)))
     print('   {:>6} | {:>7} {:>7} {:>9} {:>7} | {:>6}'.format('lead', 'chain', 'persist', 'yesterday', 'oracle', 'detail'))

@@ -116,11 +116,12 @@ def reference_age_value(age_days):
 
 
 def select_references(index, I0_times, target_times, max_age_days=14, tod_window_min=60, quantile=0.9,
-                      min_sun_elev=5.0):
+                      min_sun_elev=5.0, min_age_days=0.0):
     """
     Clear-sky reference frame of every sample, from a camera's hourly clear-score index (clear_score_index.py):
-    the latest clear frame strictly before I0, at most max_age_days before I0, whose time of day is within
-    tod_window_min minutes of the target's time of day (so it has roughly the target's light).
+    the latest clear frame strictly before I0 - min_age_days, at most max_age_days before I0, whose time of day is
+    within tod_window_min minutes of the target's time of day (so it has roughly the target's light). min_age_days > 0
+    keeps the reference from showing the current sky (ages are still counted from I0).
     A frame is clear when its clear_score is in the camera's top (1 - quantile) of daytime frames
     (sun_elev > min_sun_elev): a per-camera rank, so that hazy cameras also get references.
 
@@ -143,6 +144,7 @@ def select_references(index, I0_times, target_times, max_age_days=14, tod_window
     tt = pd.DatetimeIndex(np.asarray(target_times).astype('datetime64[ns]'))
     tod = (tt.hour * 60 + tt.minute).to_numpy()
     earliest = t0 - np.timedelta64(int(max_age_days * 24 * 60), 'm')
+    latest = t0 - np.timedelta64(int(round(min_age_days * 24 * 60)), 'm')  # candidates strictly before
 
     best = np.full(len(t0), -1, dtype=np.int64)
     best_time = np.full(len(t0), np.datetime64('NaT'), dtype='datetime64[ns]')
@@ -155,7 +157,7 @@ def select_references(index, I0_times, target_times, max_age_days=14, tod_window
         allowed = np.minimum(diff, 24 * 60 - diff) <= tod_window_min
         order = sel[np.argsort(c_time[sel])]
         times_h = c_time[order]
-        k = np.searchsorted(times_h, t0, side='left') - 1  # strictly before I0
+        k = np.searchsorted(times_h, latest, side='left') - 1  # strictly before I0 - min_age_days
         ok = allowed & (k >= 0)
         k = np.clip(k, 0, None)
         ok &= times_h[k] >= earliest
@@ -526,7 +528,7 @@ class Photocast2DDatasetZarr(Dataset):
             ref, age, self.ref_paths, self.ref_times = select_references(
                 index, self.times[self.pairs[:, 1]], self.times[self.pairs[:, 2]],
                 max_age_days=reference.get("max_age_days", 14), tod_window_min=reference.get("tod_window_min", 60),
-                quantile=reference.get("quantile", 0.9))
+                quantile=reference.get("quantile", 0.9), min_age_days=reference.get("min_age_days", 0.0))
             self.ref_age = reference_age_value(age)
             self.clear_fraction = float((ref >= 0).mean()) if len(ref) else 0.0
             # fallback: the sample's It_prev frame (24h before the target) when no clear frame qualifies
@@ -871,6 +873,50 @@ def accum_from_cfg(cfg):
     return acc
 
 
+def accum_oversample_from_cfg(cfg):
+    """Oversampling of the snowfall / snowmelt samples (data.accum_oversample in the config), None when absent or off"""
+    o = cfg["data"].get("accum_oversample")
+    if not o or not o.get("enabled", True):
+        return None
+    return o
+
+
+def accum_sample_weights(datasets, cameras, oversample):
+    """
+    Sampling weight of every sample (concatenated in dataset order, as the ConcatDataset): oversample["factor"] for the
+    samples whose window I0 -> target has, in the camera's weather crop, snowfall >= snowfall_mm or realised snowmelt
+    >= melt_mm, 1 for the others. From the crop-mean series of scripts/accum_camera_series.py (oversample["series"]):
+    running totals of snowfall and a snowpack proxy swe (a bucket filled by snowfall and emptied by potential melt),
+    so the realised melt over (a, b] is swe[a] + snowfall(a, b] - swe[b] (the potential melt alone is large on any
+    warm night). Samples outside the series (before the store starts) count as no event.
+    Returns the weights (float32) and the per-sample (snowfall, melt) event flags.
+    """
+    z = np.load(oversample["series"])
+    index = {str(c): k for k, c in enumerate(z["cameras"])}
+    times = pd.DatetimeIndex(z["times"])
+    snowfall, swe = z["snowfall"], z["swe"]
+    snow_mm, melt_mm = oversample.get("snowfall_mm", 2.0), oversample.get("melt_mm", 2.0)
+    factor = float(oversample.get("factor", 4.0))
+    assert factor >= 1, "accum_oversample.factor must be >= 1"
+    snow_ev, melt_ev = [], []
+    for cam, d in zip(cameras, datasets):
+        k = index.get(cam)
+        if k is None:
+            print(f"WARNING: {cam} not in {oversample['series']} (scripts/accum_camera_series.py): no oversampling")
+            snow_ev.append(np.zeros(len(d), dtype=bool)); melt_ev.append(np.zeros(len(d), dtype=bool))
+            continue
+        ia = times.get_indexer(pd.DatetimeIndex(d.times[d.pairs[:, 1]]))
+        ib = times.get_indexer(pd.DatetimeIndex(d.times[d.pairs[:, 2]]))
+        ok = (ia >= 0) & (ib >= 0)
+        ia, ib = np.where(ok, ia, 0), np.where(ok, ib, 0)
+        snow = snowfall[k, ib].astype(np.float64) - snowfall[k, ia]
+        melt = swe[k, ia].astype(np.float64) + snow - swe[k, ib]
+        snow_ev.append(ok & (snow >= snow_mm)); melt_ev.append(ok & (melt >= melt_mm))
+    snow_ev, melt_ev = np.concatenate(snow_ev), np.concatenate(melt_ev)
+    weights = np.where(snow_ev | melt_ev, factor, 1.0).astype(np.float32)
+    return weights, (snow_ev, melt_ev)
+
+
 def load_accum_stats(path, variables):
     """{variable: (mean, std) of log1p(mm)} from the npz of scripts/accum_stats.py"""
     f = np.load(path)
@@ -1004,6 +1050,17 @@ def get_photocast_dataloader(cfg):
     dataset.accum = accum_record(accum)
     dataset.widths = np.concatenate([np.full(len(d), d.width) for d in datasets]) if native_size is not None else None
     print(f"Loaded {len(cameras)}/{len(cfg['data']['train'])} cameras, {len(dataset)} samples")
+    # sampling weights (util.sampler): oversampling of the snowfall / snowmelt samples, None = uniform
+    dataset.sample_weights = None
+    oversample = accum_oversample_from_cfg(cfg)
+    if oversample is not None:
+        dataset.sample_weights, (snow_ev, melt_ev) = accum_sample_weights(datasets, cameras, oversample)
+        event = snow_ev | melt_ev
+        share = dataset.sample_weights[event].sum() / max(dataset.sample_weights.sum(), 1)
+        print(f"Oversampling x{oversample.get('factor', 4.0):g} of the samples with snowfall >= "
+              f"{oversample.get('snowfall_mm', 2.0):g} mm or snowmelt >= {oversample.get('melt_mm', 2.0):g} mm between I0 "
+              f"and the target ({oversample['series']}): {100 * snow_ev.mean():.1f}% snowfall, {100 * melt_ev.mean():.1f}% "
+              f"snowmelt, {100 * event.mean():.1f}% either -> {100 * share:.1f}% of the draws")
     if dem is not None:
         print(f"DEM from {dem_from_cfg(cfg)['path']}: one extra weather channel per time step")
     if accum is not None:
