@@ -106,6 +106,10 @@ def get_args_parser():
     parser.add_argument('--cond_noise_sample', default=0.0, type=float,
                         help='I0 noise level at sampling (online eval; evaluation scripts override it), for models '
                              'trained with --cond_noise_max. 0 = clean I0')
+    parser.add_argument('--anchor_noise_max', default=0.0, type=float,
+                        help='Scene anchor: a sample without a clear reference (none, dropped or the It_prev fallback) '
+                             'never loses I0 and It_prev together, and its frame noise level is drawn in [0, this] '
+                             'instead of [0, --cond_noise_max], so no sample asks the model to invent the scene. 0 = off')
     parser.add_argument('--cond_noise_prev', action='store_true',
                         help='With --cond_noise_max: It_prev gets noise of the same level as I0 (its own noise draw), '
                              'so that high levels hide both recent frames together; the level input is shared. '
@@ -300,6 +304,9 @@ def main(args):
             args.cond_noise_max, args.cond_noise_sample, ", It_prev too (same level)" if args.cond_noise_prev else "")
         if args.cond_noise_max > 0 else "no"))
     assert not args.cond_noise_prev or args.cond_noise_max > 0, '--cond_noise_prev needs --cond_noise_max > 0'
+    assert args.anchor_noise_max <= args.cond_noise_max, '--anchor_noise_max must not exceed --cond_noise_max'
+    if args.anchor_noise_max > 0:
+        print("Scene anchor: samples without a clear reference keep I0 or It_prev, frame noise <= {}".format(args.anchor_noise_max))
     args.weather_times = 3
     assert w0.shape[1] == w0.shape[2], "weather crops must be square, got {}".format(tuple(w0.shape[1:]))
     args.weather_size = w0.shape[1]

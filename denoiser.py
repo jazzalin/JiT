@@ -60,6 +60,11 @@ class Denoiser(nn.Module):
         # with cond_noise_prev, It_prev gets noise of the same level (its own draw), in training and sampling: high
         # levels then hide both recent frames together, and the level input describes both
         self.cond_noise_prev = getattr(args, 'cond_noise_prev', False)
+        # scene anchor (anchor_noise_max > 0): a sample without a clear reference (none, dropped, or the It_prev
+        # fallback) never has I0 and It_prev hidden together, and its frame noise level is drawn in [0, anchor_noise_max]
+        # instead of [0, cond_noise_max], so every sample keeps a usable view of the scene and the model is not trained
+        # to invent the landscape from the weather alone
+        self.anchor_noise_max = getattr(args, 'anchor_noise_max', 0.0)
 
         # ema
         self.ema_decay1 = args.ema_decay1
@@ -116,16 +121,20 @@ class Denoiser(nn.Module):
 
     FALLBACK_REF_AGE = 0.99  # ref_age of the It_prev fallback reference (data.reference.fallback_age 1.0)
 
-    def drop_frames(self, I0, It_prev):
+    def drop_frames(self, I0, It_prev, allow_both=None):
         """
         Blacks out (-1 in [-1, 1]) I0 and It_prev independently with probability cond_drop_prob each,
-        and both together with probability cond_drop_both_prob. Returns them and the (N,) It_prev drop mask.
+        and both together with probability cond_drop_both_prob. allow_both: optional (N,) mask of the samples that may
+        lose both frames; the others keep at least I0. Returns them and the (N,) It_prev drop mask.
         """
-        both = torch.rand(I0.shape[0], 1, 1, 1, device=I0.device) < self.cond_drop_both_prob
-        def drop(frame):
-            dropped = both | (torch.rand(frame.shape[0], 1, 1, 1, device=frame.device) < self.cond_drop_prob)
-            return torch.where(dropped, torch.full_like(frame, -1.0), frame), dropped.view(-1)
-        (I0, _), (It_prev, prev_dropped) = drop(I0), drop(It_prev)
+        n = I0.shape[0]
+        both = torch.rand(n, device=I0.device) < self.cond_drop_both_prob
+        i0_dropped = both | (torch.rand(n, device=I0.device) < self.cond_drop_prob)
+        prev_dropped = both | (torch.rand(n, device=I0.device) < self.cond_drop_prob)
+        if allow_both is not None:
+            i0_dropped = i0_dropped & (allow_both | ~prev_dropped)
+        I0 = torch.where(i0_dropped.view(-1, 1, 1, 1), torch.full_like(I0, -1.0), I0)
+        It_prev = torch.where(prev_dropped.view(-1, 1, 1, 1), torch.full_like(It_prev, -1.0), It_prev)
         return I0, It_prev, prev_dropped
 
     def noise_I0(self, I0, view_mask, sigma):
@@ -154,16 +163,27 @@ class Denoiser(nn.Module):
         w_drop = None
         cond_noise = None
         if self.training:
+            anchored = None  # samples with a clear reference (scene anchor mode only)
+            if self.anchor_noise_max > 0:
+                # the reference is dropped first, so the frame noise and dropout know which samples lack one
+                if self.use_reference and Iref is not None:
+                    Iref, ref_age = self.drop_reference(Iref, ref_age)
+                    anchored = (ref_age.view(-1) > -0.5) & (ref_age.view(-1) < self.FALLBACK_REF_AGE)
+                else:
+                    anchored = torch.zeros(I0.shape[0], dtype=torch.bool, device=I0.device)
             if self.cond_noise_max > 0:
                 # noise first, so that dropped frames stay exactly black
                 cond_noise = torch.rand(I0.shape[0], device=I0.device) * self.cond_noise_max
+                if anchored is not None:
+                    cond_noise = torch.where(anchored, cond_noise, cond_noise * (self.anchor_noise_max / self.cond_noise_max))
                 I0 = self.noise_I0(I0, view_mask, cond_noise)
                 if self.cond_noise_prev:
                     It_prev = self.noise_I0(It_prev, view_mask, cond_noise)
-            I0, It_prev, prev_dropped = self.drop_frames(I0, It_prev)
+            I0, It_prev, prev_dropped = self.drop_frames(I0, It_prev, allow_both=anchored)
             w_drop = torch.rand(x.shape[0], device=x.device) < self.weather_drop_prob
             if self.use_reference and Iref is not None:
-                Iref, ref_age = self.drop_reference(Iref, ref_age)
+                if anchored is None:
+                    Iref, ref_age = self.drop_reference(Iref, ref_age)
                 if self.fallback_ref_drop:
                     fallback = prev_dropped & (ref_age.view(-1) >= self.FALLBACK_REF_AGE)
                     Iref = torch.where(fallback.view(-1, 1, 1, 1), torch.full_like(Iref, -1.0), Iref)
